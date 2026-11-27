@@ -1,0 +1,135 @@
+{
+  "trigger_commands": {
+    "description": "触发指令列表",
+    "type": "list",
+    "default": [
+      "/ping"
+    ],
+    "obvious_hint": true,
+    "hint": "默认使用 /ping 触发，可自由修改、替换或添加多个触发词（例如 /p、/测速、!ping）。带符号前缀的触发词将直接匹配消息开头；不带符号的词将配合 AstrBot 全局唤醒前缀使用。"
+  },
+  "output_markdown": {
+    "description": "使用 Markdown 格式输出",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后输出 Markdown 排版并设置消息链 use_markdown 标记（适合 Telegram、Discord、QQ 官方机器人、WebChat 等支持 Markdown 的平台）；关闭时输出干净的纯文本。"
+  },
+  "show_ip_location": {
+    "description": "回传解析 IP 的地理位置与运营商",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后在 Ping 的同时异步查询目标解析 IP 的归属地、ISP 与 ASN 信息；关闭后仅执行本地 Ping，不发起外部 IP 归属地请求。"
+  },
+  "ip_geo_provider": {
+    "description": "IP 归属地查询源",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "ip-api",
+      "ipwho",
+      "ipinfo"
+    ],
+    "labels": [
+      "自动容错（ip-api.com -> ipwho.is -> ipinfo.io）",
+      "ip-api.com（支持中文地名与 ISP/ASN）",
+      "ipwho.is（HTTPS 免密钥）",
+      "ipinfo.io（HTTPS 免密钥）"
+    ],
+    "subtitles": [
+      "优先中文结果，超时或限流时自动切换备用免费查询源",
+      "支持 IPv4/IPv6 与简体中文归属地，免费层使用 HTTP 接口",
+      "支持 IPv4/IPv6，免密钥 HTTPS 接口",
+      "支持 IPv4/IPv6，免密钥 HTTPS 接口（免费额度限速）"
+    ],
+    "hint": "仅在开启「回传解析 IP 的地理位置与运营商」时生效。"
+  },
+  "block_local_ip": {
+    "description": "阻止本地/内网/保留 IP 的 Ping 请求",
+    "type": "bool",
+    "default": true,
+    "obvious_hint": true,
+    "hint": "强烈建议保持开启。开启后将拦截回环地址（127.0.0.0/8、::1）、私有内网（10/8、172.16/12、192.168/16、fc00::/7）、链路本地/云元数据（169.254/16、fe80::/10）、localhost/*.local 等目标，并校验域名解析结果防止 DNS 重绑定绕过。"
+  },
+  "default_count": {
+    "description": "默认 Ping 次数",
+    "type": "int",
+    "default": 4,
+    "slider": {
+      "min": 1,
+      "max": 10,
+      "step": 1
+    },
+    "hint": "当用户在指令中未指定次数时，默认发送的 ICMP 探测包数量。"
+  },
+  "max_count": {
+    "description": "单次允许的最大 Ping 次数",
+    "type": "int",
+    "default": 10,
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    },
+    "hint": "限制用户通过 -c / -n 参数指定的最大发包数，防止长时间占用资源。"
+  },
+  "timeout_seconds": {
+    "description": "单包超时时间（秒）",
+    "type": "int",
+    "default": 3,
+    "slider": {
+      "min": 1,
+      "max": 10,
+      "step": 1
+    },
+    "hint": "单个 Ping 探测包的等待超时时间（秒）。"
+  },
+  "advanced": {
+    "description": "高级与安全设置",
+    "type": "object",
+    "hint": "自定义黑白名单、展示细节与代理配置。",
+    "items": {
+      "extra_blocked_cidrs": {
+        "description": "额外禁止 Ping 的 IP 或 CIDR 网段",
+        "type": "list",
+        "default": [],
+        "hint": "每项填写一个 IP 或 CIDR 网段（例如 100.64.0.0/10、203.0.113.0/24），无论是否开启本地 IP 拦截都会生效。"
+      },
+      "allowed_targets": {
+        "description": "本地 IP 拦截白名单",
+        "type": "list",
+        "default": [],
+        "hint": "允许绕过「阻止本地/内网 IP」限制的特定域名、IP 或 CIDR 网段（例如 192.168.1.1 或 nas.local），默认为空。"
+      },
+      "show_resolved_ip_list": {
+        "description": "展示域名解析出的其他备选 IP",
+        "type": "bool",
+        "default": false,
+        "hint": "当域名解析返回多个 IPv4/IPv6 地址时，在结果中附带展示其余备选 IP（最多 4 个）。"
+      },
+      "show_per_packet_rtt": {
+        "description": "展示逐包延迟明细",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后在汇总信息下方展示每次收到的往返延迟数值。"
+      },
+      "ip_geo_timeout": {
+        "description": "IP 归属地查询超时时间（秒）",
+        "type": "int",
+        "default": 4,
+        "slider": {
+          "min": 1,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "单次 IP 归属地 HTTP 请求的超时上限（秒）。"
+      },
+      "geo_proxy": {
+        "description": "IP 归属地查询 HTTP 代理（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "仅用于外部 IP 归属地查询接口（例如 http://127.0.0.1:7890），留空则直连；本地 ICMP Ping 不走 HTTP 代理。"
+      }
+    }
+  }
+}
