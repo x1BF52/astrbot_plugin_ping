@@ -8,6 +8,63 @@
     "obvious_hint": true,
     "hint": "默认使用 /ping 触发，可自由修改、替换或添加多个触发词（例如 /p、/测速、!ping）。带符号前缀的触发词将直接匹配消息开头；不带符号的词将配合 AstrBot 全局唤醒前缀使用。"
   },
+  "dns_preset": {
+    "description": "默认 DNS 解析服务器",
+    "type": "string",
+    "default": "system",
+    "options": [
+      "system",
+      "alidns",
+      "dnspod",
+      "114",
+      "cloudflare",
+      "google",
+      "quad9",
+      "alidoh",
+      "dnspod_doh",
+      "cfdoh",
+      "googledoh",
+      "custom"
+    ],
+    "labels": [
+      "系统默认 DNS（跟随宿主机 / 容器配置）",
+      "阿里 DNS - 223.5.5.5",
+      "腾讯 DNSPod - 119.29.29.29",
+      "114 DNS - 114.114.114.114",
+      "Cloudflare DNS - 1.1.1.1",
+      "Google DNS - 8.8.8.8",
+      "Quad9 DNS - 9.9.9.9",
+      "阿里 DoH - https://dns.alidns.com/dns-query",
+      "腾讯 DoH - https://doh.pub/dns-query",
+      "Cloudflare DoH - https://cloudflare-dns.com/dns-query",
+      "Google DoH - https://dns.google/dns-query",
+      "自定义 DNS 服务器（IP / 端口 / DoH）"
+    ],
+    "subtitles": [
+      "使用操作系统的默认解析器",
+      "国内直连高速稳定（UDP 53）",
+      "国内直连高速稳定（UDP 53）",
+      "国内通用公共 DNS（UDP 53）",
+      "全球高速公共 DNS（UDP 53）",
+      "海外/代理环境常用公共 DNS（UDP 53）",
+      "注重隐私与安全的全球公共 DNS（UDP 53）",
+      "HTTPS 加密 DNS，适合防止 UDP 53 劫持",
+      "HTTPS 加密 DNS，国内直连稳定",
+      "HTTPS 加密 DNS，支持海外或代理环境",
+      "HTTPS 加密 DNS，支持海外或代理环境",
+      "在下方自由填写自建内网 DNS、自定义端口或 DoH URL"
+    ],
+    "hint": "用于 Ping 域名时的默认 DNS 解析服务器；用户也可在单次指令中通过 -d / --dns / @DNS 临时指定其他 DNS。"
+  },
+  "custom_dns_server": {
+    "description": "自定义默认 DNS 服务器地址",
+    "type": "string",
+    "default": "",
+    "condition": {
+      "dns_preset": "custom"
+    },
+    "hint": "支持 IPv4/IPv6（如 223.5.5.5、192.168.1.2:5353、[2400:3200::1]:53）、tcp://8.8.8.8:53 或 DoH 地址（https://dns.alidns.com/dns-query）。后台配置的自建内网 DNS 不受本地 IP 拦截限制。"
+  },
   "output_markdown": {
     "description": "使用 Markdown 格式输出",
     "type": "bool",
@@ -49,7 +106,7 @@
     "type": "bool",
     "default": true,
     "obvious_hint": true,
-    "hint": "强烈建议保持开启。开启后将拦截回环地址（127.0.0.0/8、::1）、私有内网（10/8、172.16/12、192.168/16、fc00::/7）、链路本地/云元数据（169.254/16、fe80::/10）、localhost/*.local 等目标，并校验域名解析结果防止 DNS 重绑定绕过。"
+    "hint": "强烈建议保持开启。开启后将拦截回环地址（127.0.0.0/8、::1）、私有内网（10/8、172.16/12、192.168/16、fc00::/7）、链路本地/云元数据（169.254/16、fe80::/10）、localhost/*.local 等目标，并校验全部 DNS 解析结果及用户单次传入的 -d DNS 服务器，防止 DNS 重绑定与 SSRF。"
   },
   "default_count": {
     "description": "默认 Ping 次数",
@@ -87,7 +144,7 @@
   "advanced": {
     "description": "高级与安全设置",
     "type": "object",
-    "hint": "自定义黑白名单、展示细节与代理配置。",
+    "hint": "探测引擎、DNS 参数控制、黑白名单、展示细节与代理配置。",
     "items": {
       "ping_backend": {
         "description": "Ping 探测引擎",
@@ -109,6 +166,23 @@
           "强制调用操作系统自带的 ping / ping6 可执行文件"
         ],
         "hint": "默认自动模式即可覆盖 Docker 精简镜像（无 ping 命令）、Linux、macOS 与 Windows。"
+      },
+      "allow_custom_dns_command": {
+        "description": "允许指令中单次自定义 DNS（-d / --dns / @DNS）",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后用户可通过 -d 223.5.5.5、--dns ali 或 @8.8.8.8 临时指定本次查询使用的 DNS（仍受本地/内网 IP 安全策略保护）；关闭后仅允许使用后台配置的默认 DNS。"
+      },
+      "dns_timeout": {
+        "description": "自定义 DNS 查询超时时间（秒）",
+        "type": "int",
+        "default": 4,
+        "slider": {
+          "min": 1,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "向自定义 UDP/TCP DNS 或 DoH 服务器发起单次查询的超时上限（秒）。"
       },
       "extra_blocked_cidrs": {
         "description": "额外禁止 Ping 的 IP 或 CIDR 网段",
@@ -146,10 +220,10 @@
         "hint": "单次 IP 归属地 HTTP 请求的超时上限（秒）。"
       },
       "geo_proxy": {
-        "description": "IP 归属地查询 HTTP 代理（可选）",
+        "description": "外部 HTTP 请求代理（IP 归属地与 DoH 可选）",
         "type": "string",
         "default": "",
-        "hint": "仅用于外部 IP 归属地查询接口（例如 http://127.0.0.1:7890），留空则直连；本地 ICMP Ping 不走 HTTP 代理。"
+        "hint": "用于外部 IP 归属地查询与 DoH（HTTPS DNS）请求（例如 http://127.0.0.1:7890），留空则直连；本地 ICMP Ping 与 UDP DNS 不走 HTTP 代理。"
       }
     }
   }

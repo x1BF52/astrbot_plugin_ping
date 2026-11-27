@@ -1,0 +1,681 @@
+"""Pure-Python DNS resolution supporting system DNS, UDP/TCP DNS (RFC 1035), and DoH (RFC 8484)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+import ipaddress
+import secrets
+import socket
+import struct
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+import aiohttp
+
+from .security import classify_blocked_ip, is_blocked_local_hostname, strip_ip_zone
+
+IpVersionMode = Literal["auto", "v4", "v6"]
+DnsTransport = Literal["system", "udp", "tcp", "doh"]
+
+_QTYPE_A = 1
+_QTYPE_AAAA = 28
+_QCLASS_IN = 1
+_RCODE_LABELS = {
+    1: "格式错误 (FORMERR)",
+    2: "服务器失败 (SERVFAIL)",
+    3: "域名不存在 (NXDOMAIN)",
+    4: "不支持的查询类型 (NOTIMP)",
+    5: "服务器拒绝查询 (REFUSED)",
+}
+
+# Built-in presets for WebUI config dropdown and per-command shorthand (-d ali, @cf, etc.)
+DNS_PRESETS: dict[str, tuple[str, str]] = {
+    "system": ("系统默认 DNS", "system"),
+    "alidns": ("阿里 DNS (223.5.5.5)", "223.5.5.5"),
+    "dnspod": ("腾讯 DNSPod (119.29.29.29)", "119.29.29.29"),
+    "114": ("114 DNS (114.114.114.114)", "114.114.114.114"),
+    "cloudflare": ("Cloudflare (1.1.1.1)", "1.1.1.1"),
+    "google": ("Google (8.8.8.8)", "8.8.8.8"),
+    "quad9": ("Quad9 (9.9.9.9)", "9.9.9.9"),
+    "alidoh": ("阿里 DoH", "https://dns.alidns.com/dns-query"),
+    "dnspod_doh": ("腾讯 DoH", "https://doh.pub/dns-query"),
+    "cfdoh": ("Cloudflare DoH", "https://cloudflare-dns.com/dns-query"),
+    "googledoh": ("Google DoH", "https://dns.google/dns-query"),
+}
+
+DNS_ALIASES: dict[str, str] = {
+    "sys": "system",
+    "default": "system",
+    "local": "system",
+    "系统": "system",
+    "ali": "alidns",
+    "aliyun": "alidns",
+    "阿里": "alidns",
+    "tx": "dnspod",
+    "tencent": "dnspod",
+    "腾讯": "dnspod",
+    "114dns": "114",
+    "cf": "cloudflare",
+    "gg": "google",
+    "q9": "quad9",
+    "ali-doh": "alidoh",
+    "txdoh": "dnspod_doh",
+    "tx-doh": "dnspod_doh",
+    "cf-doh": "cfdoh",
+    "google-doh": "googledoh",
+}
+
+
+@dataclass(frozen=True)
+class DnsServerSpec:
+    """Normalized DNS server specification."""
+
+    transport: DnsTransport
+    host: str = ""
+    port: int = 53
+    doh_url: str = ""
+    label: str = "系统默认 DNS"
+    is_custom: bool = False
+
+
+def resolve_dns_preset(preset: str, custom_value: str = "") -> str:
+    """Resolve WebUI preset + custom field into a single DNS specification string."""
+    key = (preset or "system").strip().lower()
+    if key == "custom":
+        return (custom_value or "").strip() or "system"
+    if key in DNS_PRESETS:
+        return DNS_PRESETS[key][1]
+    return key
+
+
+def parse_dns_spec(raw: str | None) -> tuple[DnsServerSpec | None, str | None]:
+    """Parse a DNS preset alias, IP[:port], udp://, tcp://, or https:// DoH URL."""
+    token = (raw or "").strip()
+    if not token:
+        return DnsServerSpec(transport="system", label="系统默认 DNS", is_custom=False), None
+
+    low = token.lower()
+    canonical_preset = DNS_ALIASES.get(low, low)
+    if canonical_preset in DNS_PRESETS:
+        preset_label, preset_target = DNS_PRESETS[canonical_preset]
+        if preset_target == "system":
+            return DnsServerSpec(transport="system", label=preset_label, is_custom=False), None
+        spec, err = parse_dns_spec(preset_target)
+        if spec is None:
+            return None, err
+        return (
+            DnsServerSpec(
+                transport=spec.transport,
+                host=spec.host,
+                port=spec.port,
+                doh_url=spec.doh_url,
+                label=preset_label,
+                is_custom=True,
+            ),
+            None,
+        )
+
+    # DoH (HTTPS only)
+    if low.startswith("https://"):
+        parsed = urlsplit(token)
+        if not parsed.hostname:
+            return None, f"无效的 DoH 地址：{token}"
+        if parsed.username or parsed.password:
+            return None, "DoH 地址不支持内嵌账号密码。"
+        label = f"DoH ({parsed.hostname})"
+        return (
+            DnsServerSpec(
+                transport="doh",
+                host=parsed.hostname,
+                port=parsed.port or 443,
+                doh_url=token,
+                label=label,
+                is_custom=True,
+            ),
+            None,
+        )
+
+    if "://" in low:
+        scheme, rest = token.split("://", 1)
+        scheme_low = scheme.lower()
+        if scheme_low not in {"udp", "tcp"}:
+            return None, f"不支持的 DNS 协议：{scheme}://（支持 IP、udp://、tcp:// 或 https:// DoH）。"
+        transport: DnsTransport = "tcp" if scheme_low == "tcp" else "udp"
+        addr_part = rest.split("/", 1)[0].strip()
+    else:
+        transport = "udp"
+        addr_part = token
+
+    host, port, err = _parse_dns_ip_port(addr_part)
+    if err or not host:
+        return None, err or f"无效的 DNS 服务器地址：{token}"
+
+    port_suffix = f":{port}" if port != 53 else ""
+    proto_prefix = "tcp://" if transport == "tcp" else ""
+    display_host = f"[{host}]" if (":" in host and port != 53) else host
+    return (
+        DnsServerSpec(
+            transport=transport,
+            host=host,
+            port=port,
+            label=f"{proto_prefix}{display_host}{port_suffix}",
+            is_custom=True,
+        ),
+        None,
+    )
+
+
+def _parse_dns_ip_port(raw_addr: str) -> tuple[str, int, str | None]:
+    """Parse an IPv4/IPv6 literal with an optional port number."""
+    text = raw_addr.strip()
+    if not text:
+        return "", 53, "DNS 服务器地址不能为空。"
+
+    host = text
+    port = 53
+    if text.startswith("["):
+        end_idx = text.find("]")
+        if end_idx <= 1:
+            return "", 53, f"无效的 IPv6 DNS 地址格式：{raw_addr}"
+        host = text[1:end_idx]
+        tail = text[end_idx + 1 :]
+        if tail:
+            if not tail.startswith(":") or not tail[1:].isdigit():
+                return "", 53, f"无效的 DNS 端口号：{raw_addr}"
+            port = int(tail[1:])
+    elif text.count(":") == 1:
+        maybe_host, maybe_port = text.rsplit(":", 1)
+        if not maybe_port.isdigit():
+            return "", 53, f"无效的 DNS 端口号：{raw_addr}"
+        host = maybe_host
+        port = int(maybe_port)
+
+    if not (1 <= port <= 65535):
+        return "", 53, f"DNS 端口超出有效范围 (1 ~ 65535)：{port}"
+
+    try:
+        ip_obj = ipaddress.ip_address(strip_ip_zone(host))
+    except ValueError:
+        return (
+            "",
+            53,
+            f"无效的 DNS 服务器 `{raw_addr}`：请填写 DNS IP（如 223.5.5.5、8.8.8.8）、"
+            "DoH URL（https://...）或预设名（ali / dnspod / cf / google / system）。",
+        )
+    return str(ip_obj), port, None
+
+
+def build_dns_query(domain: str, qtype: int, txid: int | None = None) -> tuple[int, bytes]:
+    """Encode a standard RFC 1035 DNS query wire packet."""
+    query_id = secrets.randbits(16) if txid is None else (txid & 0xFFFF)
+    # Flags: QR=0, Opcode=0, RD=1 (0x0100)
+    header = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+
+    labels = [part for part in domain.strip(".").split(".") if part]
+    if not labels:
+        raise ValueError("空域名无法构造 DNS 查询")
+
+    qname_parts: list[bytes] = []
+    for label in labels:
+        raw = label.encode("ascii")
+        if not (1 <= len(raw) <= 63):
+            raise ValueError(f"域名标签长度非法：{label}")
+        qname_parts.append(bytes([len(raw)]) + raw)
+    qname = b"".join(qname_parts) + b"\x00"
+
+    question = qname + struct.pack("!HH", qtype, _QCLASS_IN)
+    return query_id, header + question
+
+
+def _skip_dns_name(packet: bytes, offset: int) -> int:
+    """Advance offset past a (possibly pointer-compressed) DNS domain name safely."""
+    size = len(packet)
+    pos = offset
+    hops = 0
+    while pos < size:
+        hops += 1
+        if hops > 128:
+            raise ValueError("DNS 响应存在畸形指针循环")
+        length = packet[pos]
+        if length == 0:
+            return pos + 1
+        if (length & 0xC0) == 0xC0:
+            if pos + 2 > size:
+                raise ValueError("DNS 名称指针截断")
+            return pos + 2
+        if length > 63:
+            raise ValueError("DNS 名称标签格式无效")
+        pos += 1 + length
+    raise ValueError("DNS 名称超出报文边界")
+
+
+def parse_dns_response(
+    packet: bytes,
+    *,
+    expected_txid: int | None,
+    expected_qtype: int,
+) -> tuple[list[str], int, bool]:
+    """Parse RFC 1035 DNS response and return (ip_list, rcode, truncated)."""
+    if len(packet) < 12:
+        raise ValueError("DNS 响应报文过短")
+
+    txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+    if expected_txid is not None and txid != (expected_txid & 0xFFFF):
+        raise ValueError("DNS 响应 Transaction ID 不匹配")
+    if (flags & 0x8000) == 0:
+        raise ValueError("收到的报文不是 DNS 响应")
+
+    truncated = bool(flags & 0x0200)
+    rcode = flags & 0x000F
+
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(packet, offset)
+        if offset + 4 > len(packet):
+            raise ValueError("DNS Question 段截断")
+        offset += 4
+
+    ips: list[str] = []
+    for _ in range(ancount):
+        if offset >= len(packet):
+            break
+        offset = _skip_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            break
+        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        if offset + rdlength > len(packet):
+            break
+        rdata = packet[offset : offset + rdlength]
+        offset += rdlength
+
+        if rclass != _QCLASS_IN or rtype != expected_qtype:
+            continue
+        if rtype == _QTYPE_A and rdlength == 4:
+            addr = str(ipaddress.IPv4Address(rdata))
+            if addr not in ips:
+                ips.append(addr)
+        elif rtype == _QTYPE_AAAA and rdlength == 16:
+            addr = str(ipaddress.IPv6Address(rdata))
+            if addr not in ips:
+                ips.append(addr)
+
+    return ips, rcode, truncated
+
+
+class _UdpDnsClientProtocol(asyncio.DatagramProtocol):
+    """Single-shot asyncio UDP protocol for RFC 1035 DNS queries."""
+
+    def __init__(self, future: asyncio.Future[bytes]) -> None:
+        self._future = future
+
+    def datagram_received(self, data: bytes, addr: Any) -> None:
+        if not self._future.done():
+            self._future.set_result(data)
+
+    def error_received(self, exc: Exception) -> None:
+        if not self._future.done():
+            self._future.set_exception(exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        if exc is not None and not self._future.done():
+            self._future.set_exception(exc)
+
+
+class DnsResolver:
+    """Resolve hostnames via system DNS, UDP/TCP DNS servers, or DoH."""
+
+    def __init__(
+        self,
+        session_getter: Callable[[], Awaitable[aiohttp.ClientSession]],
+    ) -> None:
+        self._get_session = session_getter
+
+    async def validate_user_dns_spec(
+        self,
+        spec: DnsServerSpec,
+        *,
+        block_local_ip: bool,
+        extra_blocked_cidrs: list[str],
+        allowed_targets: list[str],
+    ) -> str | None:
+        """Prevent SSRF when an end user overrides DNS via -d / --dns / @."""
+        if not spec.is_custom:
+            return None
+
+        if spec.transport in {"udp", "tcp"}:
+            reason = classify_blocked_ip(
+                spec.host,
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_blocked_cidrs,
+                allowed_targets=allowed_targets,
+                original_host=spec.host,
+            )
+            if reason:
+                return f"禁止单次指定本地/受限 DNS 服务器 {spec.host}（{reason}）。"
+            return None
+
+        if spec.transport == "doh":
+            host_block = is_blocked_local_hostname(
+                spec.host,
+                block_local_ip=block_local_ip,
+                allowed_targets=allowed_targets,
+            )
+            if host_block:
+                return f"禁止单次指定本地 DoH 服务器 {spec.host}（{host_block}）。"
+            doh_ips, err = await self._resolve_system(spec.host, ip_version="auto", timeout_seconds=4)
+            if err or not doh_ips:
+                return f"无法解析指定的 DoH 服务器域名 {spec.host}。"
+            for ip_item in doh_ips:
+                reason = classify_blocked_ip(
+                    ip_item,
+                    block_local_ip=block_local_ip,
+                    extra_blocked_cidrs=extra_blocked_cidrs,
+                    allowed_targets=allowed_targets,
+                    original_host=spec.host,
+                )
+                if reason:
+                    return f"禁止单次指定解析到本地/受限网段的 DoH 服务器 {spec.host}（{reason}）。"
+        return None
+
+    async def resolve_target(
+        self,
+        host: str,
+        *,
+        ip_version: IpVersionMode = "auto",
+        dns_spec: DnsServerSpec | None = None,
+        timeout_seconds: int = 4,
+        proxy: str = "",
+    ) -> tuple[list[str], str | None]:
+        """Resolve a hostname or validate a literal IP according to the requested IP family."""
+        try:
+            literal_ip = ipaddress.ip_address(strip_ip_zone(host))
+        except ValueError:
+            literal_ip = None
+
+        if literal_ip is not None:
+            if ip_version == "v4" and literal_ip.version != 4:
+                return [], f"目标 {host} 是 IPv6 地址，无法使用仅 IPv4 (-4) 模式。"
+            if ip_version == "v6" and literal_ip.version != 6:
+                return [], f"目标 {host} 是 IPv4 地址，无法使用仅 IPv6 (-6) 模式。"
+            return [str(literal_ip)], None
+
+        try:
+            lookup_host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return [], f"域名格式无效，无法进行 DNS 解析：{host}"
+
+        active_spec = dns_spec or DnsServerSpec(transport="system", label="系统默认 DNS")
+        if active_spec.transport == "system":
+            return await self._resolve_system(
+                lookup_host,
+                display_host=host,
+                ip_version=ip_version,
+                timeout_seconds=max(timeout_seconds, 6),
+            )
+
+        return await self._resolve_custom_dns(
+            lookup_host,
+            display_host=host,
+            ip_version=ip_version,
+            spec=active_spec,
+            timeout_seconds=max(1, int(timeout_seconds)),
+            proxy=proxy,
+        )
+
+    async def _resolve_system(
+        self,
+        lookup_host: str,
+        *,
+        display_host: str = "",
+        ip_version: IpVersionMode = "auto",
+        timeout_seconds: int = 6,
+    ) -> tuple[list[str], str | None]:
+        host_label = display_host or lookup_host
+        family = socket.AF_UNSPEC
+        if ip_version == "v4":
+            family = socket.AF_INET
+        elif ip_version == "v6":
+            family = socket.AF_INET6
+
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(lookup_host, None, family=family, type=socket.SOCK_STREAM),
+                timeout=float(timeout_seconds),
+            )
+        except TimeoutError:
+            return [], f"DNS 解析超时：无法在规定时间内解析 {host_label}。"
+        except socket.gaierror:
+            if ip_version == "v4":
+                return [], f"DNS 解析失败：未找到 {host_label} 的 IPv4 (A) 记录或域名不存在。"
+            if ip_version == "v6":
+                return [], f"DNS 解析失败：未找到 {host_label} 的 IPv6 (AAAA) 记录或域名不存在。"
+            return [], f"DNS 解析失败：无法解析域名 {host_label}。"
+        except OSError as exc:
+            return [], f"DNS 解析异常：{exc}"
+
+        v4_ips: list[str] = []
+        v6_ips: list[str] = []
+        for info in infos:
+            addr = info[4][0]
+            if not addr:
+                continue
+            try:
+                parsed = ipaddress.ip_address(strip_ip_zone(addr))
+                canonical = str(parsed)
+            except ValueError:
+                continue
+            if parsed.version == 4 and canonical not in v4_ips:
+                v4_ips.append(canonical)
+            elif parsed.version == 6 and canonical not in v6_ips:
+                v6_ips.append(canonical)
+
+        resolved = v4_ips if ip_version == "v4" else (v6_ips if ip_version == "v6" else v4_ips + v6_ips)
+        if not resolved:
+            return [], f"DNS 解析失败：未获取到 {host_label} 的有效 IP 地址。"
+        return resolved, None
+
+    async def _resolve_custom_dns(
+        self,
+        lookup_host: str,
+        *,
+        display_host: str,
+        ip_version: IpVersionMode,
+        spec: DnsServerSpec,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> tuple[list[str], str | None]:
+        qtypes = [_QTYPE_A] if ip_version == "v4" else ([_QTYPE_AAAA] if ip_version == "v6" else [_QTYPE_A, _QTYPE_AAAA])
+        tasks = [
+            self._query_single_rr(lookup_host, qtype, spec, timeout_seconds=timeout_seconds, proxy=proxy)
+            for qtype in qtypes
+        ]
+        results = await asyncio.gather(*tasks)
+
+        v4_ips: list[str] = []
+        v6_ips: list[str] = []
+        rcodes: list[int] = []
+        errors: list[str] = []
+
+        for qtype, (ips, rcode, err) in zip(qtypes, results, strict=True):
+            if err:
+                errors.append(err)
+                continue
+            if rcode is not None:
+                rcodes.append(rcode)
+            if qtype == _QTYPE_A:
+                for ip in ips:
+                    if ip not in v4_ips:
+                        v4_ips.append(ip)
+            else:
+                for ip in ips:
+                    if ip not in v6_ips:
+                        v6_ips.append(ip)
+
+        resolved = v4_ips + v6_ips
+        if resolved:
+            return resolved, None
+
+        if any(rc == 3 for rc in rcodes):
+            return [], f"DNS 解析失败（{spec.label}）：域名 {display_host} 不存在 (NXDOMAIN)。"
+        non_zero = [rc for rc in rcodes if rc != 0]
+        if non_zero:
+            desc = _RCODE_LABELS.get(non_zero[0], f"RCODE={non_zero[0]}")
+            return [], f"DNS 解析失败（{spec.label}）：{desc}。"
+        if errors:
+            return [], f"DNS 查询失败（{spec.label}）：{errors[0]}"
+
+        if ip_version == "v4":
+            return [], f"DNS 解析失败（{spec.label}）：未找到 {display_host} 的 IPv4 (A) 记录。"
+        if ip_version == "v6":
+            return [], f"DNS 解析失败（{spec.label}）：未找到 {display_host} 的 IPv6 (AAAA) 记录。"
+        return [], f"DNS 解析失败（{spec.label}）：未找到 {display_host} 的有效 IP 记录。"
+
+    async def _query_single_rr(
+        self,
+        domain: str,
+        qtype: int,
+        spec: DnsServerSpec,
+        *,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> tuple[list[str], int | None, str | None]:
+        try:
+            txid, query_pkt = build_dns_query(domain, qtype)
+        except ValueError as exc:
+            return [], None, str(exc)
+
+        try:
+            if spec.transport == "doh":
+                raw_resp = await self._exchange_doh(
+                    spec.doh_url,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                    proxy=proxy,
+                )
+                ips, rcode, _tc = parse_dns_response(
+                    raw_resp,
+                    expected_txid=txid,
+                    expected_qtype=qtype,
+                )
+                return ips, rcode, None
+
+            if spec.transport == "tcp":
+                raw_resp = await self._exchange_tcp(
+                    spec.host,
+                    spec.port,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                )
+                ips, rcode, _tc = parse_dns_response(
+                    raw_resp,
+                    expected_txid=txid,
+                    expected_qtype=qtype,
+                )
+                return ips, rcode, None
+
+            raw_resp = await self._exchange_udp(
+                spec.host,
+                spec.port,
+                query_pkt,
+                timeout_seconds=timeout_seconds,
+            )
+            ips, rcode, truncated = parse_dns_response(
+                raw_resp,
+                expected_txid=txid,
+                expected_qtype=qtype,
+            )
+            if truncated:
+                raw_tcp = await self._exchange_tcp(
+                    spec.host,
+                    spec.port,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                )
+                ips, rcode, _ = parse_dns_response(
+                    raw_tcp,
+                    expected_txid=txid,
+                    expected_qtype=qtype,
+                )
+            return ips, rcode, None
+        except TimeoutError:
+            return [], None, f"连接 DNS 服务器超时（{timeout_seconds}s）"
+        except Exception as exc:
+            return [], None, str(exc)
+
+    async def _exchange_udp(
+        self,
+        server_ip: str,
+        port: int,
+        query_pkt: bytes,
+        *,
+        timeout_seconds: int,
+    ) -> bytes:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bytes] = loop.create_future()
+        transport, _protocol = await asyncio.wait_for(
+            loop.create_datagram_endpoint(
+                lambda: _UdpDnsClientProtocol(fut),
+                remote_addr=(server_ip, port),
+            ),
+            timeout=float(timeout_seconds),
+        )
+        try:
+            transport.sendto(query_pkt)
+            return await asyncio.wait_for(fut, timeout=float(timeout_seconds))
+        finally:
+            transport.close()
+
+    async def _exchange_tcp(
+        self,
+        server_ip: str,
+        port: int,
+        query_pkt: bytes,
+        *,
+        timeout_seconds: int,
+    ) -> bytes:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(server_ip, port),
+            timeout=float(timeout_seconds),
+        )
+        try:
+            writer.write(struct.pack("!H", len(query_pkt)) + query_pkt)
+            await asyncio.wait_for(writer.drain(), timeout=float(timeout_seconds))
+            header = await asyncio.wait_for(reader.readexactly(2), timeout=float(timeout_seconds))
+            resp_len = struct.unpack("!H", header)[0]
+            return await asyncio.wait_for(reader.readexactly(resp_len), timeout=float(timeout_seconds))
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _exchange_doh(
+        self,
+        doh_url: str,
+        query_pkt: bytes,
+        *,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> bytes:
+        session = await self._get_session()
+        req_timeout = aiohttp.ClientTimeout(total=float(timeout_seconds))
+        headers = {
+            "Content-Type": "application/dns-message",
+            "Accept": "application/dns-message",
+        }
+        proxy_arg = proxy.strip() or None
+        async with session.post(
+            doh_url,
+            data=query_pkt,
+            headers=headers,
+            timeout=req_timeout,
+            proxy=proxy_arg,
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"DoH 返回 HTTP {resp.status}")
+            return await resp.read()

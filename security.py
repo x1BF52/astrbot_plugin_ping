@@ -1,0 +1,208 @@
+"""Target normalization and local/private/reserved IP security filtering."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from typing import Any
+from urllib.parse import urlsplit
+
+_LOCAL_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "broadcasthost",
+    }
+)
+_LOCAL_HOSTNAME_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".localdomain",
+    ".internal",
+    ".home.arpa",
+)
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def parse_trigger_list(raw: Any) -> list[str]:
+    """Normalize a list or comma/newline-separated string into unique non-empty tokens."""
+    items: list[str] = []
+    if isinstance(raw, list | tuple | set):
+        sources = [str(item) for item in raw]
+    elif isinstance(raw, str):
+        sources = re.split(r"[\n,，]+", raw)
+    else:
+        return []
+
+    for src in sources:
+        token = src.strip()
+        if token and token not in items:
+            items.append(token)
+    return items
+
+
+def strip_ip_zone(ip_str: str) -> str:
+    """Strip an IPv6 zone identifier (e.g. 'fe80::1%eth0' -> 'fe80::1')."""
+    return ip_str.split("%", 1)[0].strip()
+
+
+def normalize_target(raw: str) -> str:
+    """Extract and sanitize a hostname or IP address from user input (including URLs)."""
+    raw_stripped = raw.strip().strip("\"'`<>")
+    if not raw_stripped:
+        return ""
+
+    # Preserve bracketed IPv6 syntax with optional port, e.g. [2606:4700:4700::1111]:443
+    if raw_stripped.startswith("["):
+        end_idx = raw_stripped.find("]")
+        if end_idx > 1:
+            candidate = raw_stripped[1:end_idx].strip()
+            return _validate_host_token(candidate)
+
+    if "://" in raw_stripped:
+        try:
+            parsed = urlsplit(raw_stripped)
+            if parsed.hostname:
+                return _validate_host_token(parsed.hostname)
+        except ValueError:
+            return ""
+
+    # Handle path/query pasted without scheme, e.g. example.com/path or example.com:8080/path
+    if "/" in raw_stripped:
+        head = raw_stripped.split("/", 1)[0]
+        if ":" not in head or head.count(":") == 1:
+            raw_stripped = head
+
+    # Strip host:port when there is a single colon and right side is a numeric port
+    if raw_stripped.count(":") == 1:
+        host_part, port_part = raw_stripped.rsplit(":", 1)
+        if host_part and port_part.isdigit():
+            raw_stripped = host_part
+
+    return _validate_host_token(raw_stripped)
+
+
+def _validate_host_token(token: str) -> str:
+    """Verify host token has no control chars, shell metacharacters, or leading dashes."""
+    host = token.strip().strip("[]")
+    if not host or len(host) > 253:
+        return ""
+    if host.startswith("-"):
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        return ""
+    if any(ch in host for ch in ("/", "\\", "@", "?", "#", ";", "&", "|", "$", "`")):
+        return ""
+    if host.endswith(".") and host != ".":
+        host = host[:-1]
+    return host
+
+
+def _is_whitelisted(
+    host: str,
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    allowed_targets: list[str],
+) -> bool:
+    """Return True if the host or resolved IP matches an admin-configured whitelist entry."""
+    host_low = host.strip().lower().rstrip(".")
+    for raw_entry in allowed_targets:
+        entry = str(raw_entry or "").strip().lower().rstrip(".")
+        if not entry:
+            continue
+        if host_low and entry == host_low:
+            return True
+        if ip_obj is not None:
+            try:
+                net = ipaddress.ip_network(entry, strict=False)
+                if ip_obj.version == net.version and ip_obj in net:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def is_blocked_local_hostname(
+    host: str,
+    *,
+    block_local_ip: bool = True,
+    allowed_targets: list[str] | None = None,
+) -> str | None:
+    """Block well-known local hostnames before DNS lookup when local IP protection is enabled."""
+    if not block_local_ip:
+        return None
+    low = host.strip().lower().rstrip(".")
+    if _is_whitelisted(low, None, allowed_targets or []):
+        return None
+    if low in _LOCAL_HOSTNAMES:
+        return "本地回环主机名 (localhost)"
+    for suffix in _LOCAL_HOSTNAME_SUFFIXES:
+        if low.endswith(suffix):
+            return f"本地域名后缀 ({suffix})"
+    return None
+
+
+def unwrap_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an IP address and unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)."""
+    ip_obj = ipaddress.ip_address(strip_ip_zone(ip_str))
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def classify_blocked_ip(
+    ip_str: str,
+    *,
+    block_local_ip: bool = True,
+    extra_blocked_cidrs: list[str] | None = None,
+    allowed_targets: list[str] | None = None,
+    original_host: str = "",
+) -> str | None:
+    """Return a block reason if ip_str violates local/private/reserved or custom CIDR policies."""
+    try:
+        ip_obj = unwrap_ip(ip_str)
+    except ValueError:
+        return "无效 IP 地址"
+
+    # Explicit admin blocklist always applies first
+    for raw_cidr in extra_blocked_cidrs or []:
+        entry = str(raw_cidr or "").strip()
+        if not entry:
+            continue
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+            if ip_obj.version == net.version and ip_obj in net:
+                return f"自定义禁止网段 ({net})"
+        except ValueError:
+            continue
+
+    if not block_local_ip:
+        return None
+
+    if _is_whitelisted(original_host, ip_obj, allowed_targets or []):
+        return None
+
+    if ip_obj.is_loopback:
+        return "回环地址 (Loopback)"
+    if ip_obj.is_unspecified:
+        return "未指定地址 (Unspecified)"
+    if ip_obj.is_link_local:
+        return "链路本地地址 (Link-Local / 云元数据网段)"
+    if ip_obj.is_multicast:
+        return "组播地址 (Multicast)"
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return "共享地址空间 (CGNAT 100.64.0.0/10)"
+    if ip_obj.is_private:
+        return "私有内网地址 (Private)"
+    if ip_obj.is_reserved:
+        return "保留地址 (Reserved)"
+    if not ip_obj.is_global:
+        return "非公网/特殊保留地址 (Non-Global)"
+
+    return None
+
+
+def is_public_routable_ip(ip_str: str) -> bool:
+    """Return True if ip_str is a global public IP suitable for external lookups."""
+    return classify_blocked_ip(ip_str, block_local_ip=True) is None

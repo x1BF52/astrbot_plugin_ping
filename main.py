@@ -1,8 +1,9 @@
-"""AstrBot local ping plugin with IPv4/IPv6 selection, local IP protection, IP geolocation, and Markdown output toggle."""
+"""AstrBot local ping plugin with built-in ICMP, custom DNS, local IP guard, IP geo, and Markdown toggle."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import re
 from typing import Any
 
@@ -18,11 +19,14 @@ except ImportError:  # pragma: no cover - fallback for legacy AstrBot versions
     GreedyStr = str  # type: ignore[misc, assignment]
 
 from .ping_service import (
+    PingBackendMode,
     PingService,
     format_help_message,
     format_ping_result,
+    parse_dns_spec,
     parse_ping_args,
     parse_trigger_list,
+    resolve_dns_preset,
 )
 
 _DEFAULT_TRIGGERS = ("/ping",)
@@ -38,6 +42,30 @@ def _custom_filter_decorator(filter_cls):
     if callable(deco):
         return deco(filter_cls)
     return lambda fn: fn
+
+
+@dataclass(frozen=True)
+class _RuntimeOptions:
+    """Typed snapshot of plugin runtime settings for one command execution."""
+
+    use_markdown: bool
+    default_count: int
+    max_count: int
+    timeout_seconds: int
+    block_local_ip: bool
+    show_ip_location: bool
+    ip_geo_provider: str
+    default_dns_server: str
+    default_dns_label: str
+    allow_custom_dns_command: bool
+    dns_timeout: int
+    ping_backend: PingBackendMode
+    extra_blocked_cidrs: list[str]
+    allowed_targets: list[str]
+    show_resolved_ip_list: bool
+    show_per_packet_rtt: bool
+    ip_geo_timeout: int
+    geo_proxy: str
 
 
 class _DynamicWakeFilter(_BaseCustomFilter):
@@ -58,7 +86,7 @@ class _DynamicWakeFilter(_BaseCustomFilter):
 
 
 class PingPlugin(Star):
-    """AstrBot 本地 Ping 插件：支持 /ping（可自定义触发词）、IPv4/IPv6、次数控制、本地 IP 拦截、IP 位置查询与 Markdown 输出开关。"""
+    """AstrBot 本地 Ping 插件：内置 ICMP、自定义 DNS（后台 + 单次）、IPv4/IPv6、本地 IP 拦截与 Markdown 开关。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
         global _ACTIVE_PLUGIN
@@ -67,6 +95,7 @@ class PingPlugin(Star):
         self._session: aiohttp.ClientSession | None = None
         self._service = PingService(self._get_session)
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_PINGS)
+        self._last_synced_cmds: tuple[str, ...] | None = None
         _ACTIVE_PLUGIN = self
         self._sync_command_filters()
 
@@ -75,7 +104,7 @@ class PingPlugin(Star):
         global _ACTIVE_PLUGIN
         _ACTIVE_PLUGIN = self
         await self._get_session()
-        self._sync_command_filters()
+        self._sync_command_filters(force=True)
 
     async def terminate(self) -> None:
         """Release HTTP resources cleanly when the plugin unloads or reloads."""
@@ -96,7 +125,6 @@ class PingPlugin(Star):
     # Configuration helpers
     # ------------------------------------------------------------------
     def _get_configured_triggers(self) -> list[str]:
-        """Return configured trigger commands; defaults to ['/ping'] when unset."""
         if "trigger_commands" in self.config:
             triggers = parse_trigger_list(self.config.get("trigger_commands"))
             if triggers:
@@ -107,39 +135,80 @@ class PingPlugin(Star):
         triggers = self._get_configured_triggers()
         return triggers[0] if triggers else "/ping"
 
-    def _use_markdown(self) -> bool:
-        return bool(self.config.get("output_markdown", False))
-
-    def _get_int_config(self, key: str, default: int, *, min_val: int, max_val: int) -> int:
-        raw = self.config.get(key, default)
+    @staticmethod
+    def _clamp_int(raw: Any, default: int, *, min_val: int, max_val: int) -> int:
         try:
             value = int(raw)
         except (TypeError, ValueError):
             value = default
         return max(min_val, min(value, max_val))
 
-    def _get_advanced_config(self) -> dict[str, Any]:
-        adv = self.config.get("advanced")
-        return adv if isinstance(adv, dict) else {}
+    def _read_runtime_options(self) -> _RuntimeOptions:
+        adv_raw = self.config.get("advanced")
+        adv: dict[str, Any] = adv_raw if isinstance(adv_raw, dict) else {}
 
-    def _make_text_result(self, event: AstrMessageEvent, text: str):
-        """Build a plain text result and align AstrBot's use_markdown flag with plugin config."""
+        max_count = self._clamp_int(self.config.get("max_count", 10), 10, min_val=1, max_val=20)
+        default_count = self._clamp_int(
+            self.config.get("default_count", 4), 4, min_val=1, max_val=max_count
+        )
+        timeout_seconds = self._clamp_int(
+            self.config.get("timeout_seconds", 3), 3, min_val=1, max_val=10
+        )
+        dns_timeout = self._clamp_int(adv.get("dns_timeout", 4), 4, min_val=1, max_val=10)
+        ip_geo_timeout = self._clamp_int(adv.get("ip_geo_timeout", 4), 4, min_val=1, max_val=10)
+
+        ping_backend_raw = str(adv.get("ping_backend") or "auto").strip().lower()
+        ping_backend: PingBackendMode = (
+            ping_backend_raw if ping_backend_raw in {"auto", "builtin", "system"} else "auto"  # type: ignore[assignment]
+        )
+
+        dns_preset = str(self.config.get("dns_preset") or "system").strip()
+        custom_dns = str(self.config.get("custom_dns_server") or "").strip()
+        default_dns_server = resolve_dns_preset(dns_preset, custom_dns)
+        parsed_dns, _ = parse_dns_spec(default_dns_server)
+        default_dns_label = parsed_dns.label if (parsed_dns and parsed_dns.is_custom) else ""
+
+        return _RuntimeOptions(
+            use_markdown=bool(self.config.get("output_markdown", False)),
+            default_count=default_count,
+            max_count=max_count,
+            timeout_seconds=timeout_seconds,
+            block_local_ip=bool(self.config.get("block_local_ip", True)),
+            show_ip_location=bool(self.config.get("show_ip_location", True)),
+            ip_geo_provider=str(self.config.get("ip_geo_provider") or "auto").strip(),
+            default_dns_server=default_dns_server,
+            default_dns_label=default_dns_label,
+            allow_custom_dns_command=bool(adv.get("allow_custom_dns_command", True)),
+            dns_timeout=dns_timeout,
+            ping_backend=ping_backend,
+            extra_blocked_cidrs=parse_trigger_list(adv.get("extra_blocked_cidrs")),
+            allowed_targets=parse_trigger_list(adv.get("allowed_targets")),
+            show_resolved_ip_list=bool(adv.get("show_resolved_ip_list", False)),
+            show_per_packet_rtt=bool(adv.get("show_per_packet_rtt", False)),
+            ip_geo_timeout=ip_geo_timeout,
+            geo_proxy=str(adv.get("geo_proxy") or "").strip(),
+        )
+
+    def _make_text_result(self, event: AstrMessageEvent, text: str, *, use_markdown: bool):
         res = event.plain_result(text)
         if hasattr(res, "use_markdown"):
-            res.use_markdown(self._use_markdown())
+            res.use_markdown(use_markdown)
         return res
 
     # ------------------------------------------------------------------
-    # Dynamic trigger synchronization & matching
+    # Dynamic command trigger synchronization & matching
     # ------------------------------------------------------------------
-    def _get_wake_prefixes(self, event: AstrMessageEvent | None = None, cfg: Any = None) -> list[str]:
+    def _get_wake_prefixes(
+        self,
+        event: AstrMessageEvent | None = None,
+        cfg: Any = None,
+    ) -> list[str]:
         try:
-            if isinstance(cfg, dict):
-                eff_cfg = cfg
-            elif event is not None:
-                eff_cfg = self.context.get_config(umo=event.unified_msg_origin)
-            else:
-                eff_cfg = self.context.get_config()
+            eff_cfg = cfg if isinstance(cfg, dict) else (
+                self.context.get_config(umo=event.unified_msg_origin)
+                if event is not None
+                else self.context.get_config()
+            )
             prefixes = eff_cfg.get("wake_prefix", ["/"]) if isinstance(eff_cfg, dict) else ["/"]
             if isinstance(prefixes, list) and prefixes:
                 return [str(p) for p in prefixes if isinstance(p, str)]
@@ -153,11 +222,10 @@ class PingPlugin(Star):
             return False
         first = trigger[0]
         last = trigger[-1]
-        return (not first.isalnum() and first != "_") or last in {":", "："}
+        return (not first.isalnum() and first not in {"_"}) or last in {":", "："}
 
     @classmethod
     def _strip_leading_wake_prefix(cls, trigger: str, prefixes: list[str]) -> str | None:
-        """Convert '/ping' -> 'ping' if it starts with an active AstrBot wake_prefix."""
         candidates = sorted({p for p in prefixes if p}, key=len, reverse=True)
         stripped = trigger.strip()
         for prefix in candidates:
@@ -169,7 +237,6 @@ class PingPlugin(Star):
         return None
 
     def _get_bare_commands(self, prefixes: list[str] | None = None) -> list[str]:
-        """Extract bare command names (without leading AstrBot wake_prefix) from configured triggers."""
         active_prefixes = prefixes if prefixes is not None else self._get_wake_prefixes()
         bare_cmds: list[str] = []
         for item in self._get_configured_triggers():
@@ -178,15 +245,18 @@ class PingPlugin(Star):
                 bare_cmds.append(bare)
         return bare_cmds
 
-    def _sync_command_filters(self) -> None:
+    def _sync_command_filters(self, *, force: bool = False) -> None:
         """Synchronize configured command triggers onto AstrBot's CommandFilter descriptors."""
+        bare_cmds = self._get_bare_commands()
+        cmd_key = tuple(bare_cmds)
+        if not force and cmd_key == self._last_synced_cmds:
+            return
+
         try:
             from astrbot.core.star.filter.command import CommandFilter
             from astrbot.core.star.star_handler import star_handlers_registry
         except Exception:
             return
-
-        bare_cmds = self._get_bare_commands()
 
         for handler in star_handlers_registry:
             if getattr(handler, "handler_module_path", None) != self.__module__:
@@ -202,22 +272,18 @@ class PingPlugin(Star):
                         flt.command_name = bare_cmds[0]
                         flt.alias = set(bare_cmds[1:])
                         flt._cmpl_cmd_names = None
+        self._last_synced_cmds = cmd_key
 
     def _is_registered_command_allowed(self, event: AstrMessageEvent) -> bool:
-        """Verify an invocation routed via CommandFilter is still enabled in trigger_commands."""
         if self._match_custom_trigger(event):
             return True
         msg_str = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
         if not msg_str:
             return False
         prefixes = self._get_wake_prefixes(event)
-        for bare in self._get_bare_commands(prefixes):
-            if self._match_trigger_prefix(msg_str, bare):
-                return True
-        return False
+        return any(self._match_trigger_prefix(msg_str, bare) for bare in self._get_bare_commands(prefixes))
 
     def _matches_registered_command(self, event: AstrMessageEvent, cfg: Any = None) -> bool:
-        """Return True if our CommandFilter handler already matches this event."""
         if not getattr(event, "is_at_or_wake_command", False):
             return False
         try:
@@ -229,7 +295,6 @@ class PingPlugin(Star):
         msg_str = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
         if not msg_str:
             return False
-
         for handler in star_handlers_registry:
             if getattr(handler, "handler_module_path", None) != self.__module__:
                 continue
@@ -271,8 +336,11 @@ class PingPlugin(Star):
         raw_msg = "".join(plain_parts) if plain_parts else (event.get_message_str() or "")
         return _MSG_ID_SUFFIX_RE.sub("", raw_msg).lstrip()
 
-    def _match_custom_trigger(self, event: AstrMessageEvent, cfg: Any = None) -> str | None:
-        """Check whether an incoming message matches any configured trigger command."""
+    def _match_custom_trigger(
+        self,
+        event: AstrMessageEvent,
+        cfg: Any = None,
+    ) -> str | None:
         triggers = sorted(self._get_configured_triggers(), key=len, reverse=True)
         if not triggers:
             return None
@@ -284,9 +352,7 @@ class PingPlugin(Star):
             if hasattr(event, "get_extra")
             else ""
         ) or ""
-        reconstructed = (
-            f"{consumed_prefix}{msg_str}" if consumed_prefix and msg_str else msg_str
-        )
+        reconstructed = f"{consumed_prefix}{msg_str}" if consumed_prefix and msg_str else msg_str
         is_wake_cmd = bool(getattr(event, "is_at_or_wake_command", False))
         prefixes = self._get_wake_prefixes(event, cfg)
 
@@ -308,7 +374,6 @@ class PingPlugin(Star):
         return None
 
     def _extract_custom_trigger_args(self, event: AstrMessageEvent, matched_trigger: str) -> str:
-        """Strip the matched custom trigger prefix and return the remaining arguments."""
         raw_plain = self._get_raw_plain_text(event)
         if self._has_explicit_symbol(matched_trigger):
             if self._match_trigger_prefix(raw_plain, matched_trigger):
@@ -341,80 +406,73 @@ class PingPlugin(Star):
     # Core execution handler
     # ------------------------------------------------------------------
     async def _handle_ping(self, event: AstrMessageEvent, raw_args: str):
-        """Parse arguments, execute ping safely, and yield formatted response."""
-        use_md = self._use_markdown()
-        max_count = self._get_int_config("max_count", 10, min_val=1, max_val=20)
-        default_count = self._get_int_config("default_count", 4, min_val=1, max_val=max_count)
-        timeout_seconds = self._get_int_config("timeout_seconds", 3, min_val=1, max_val=10)
-        block_local_ip = bool(self.config.get("block_local_ip", True))
-        show_ip_location = bool(self.config.get("show_ip_location", True))
-        ip_geo_provider = str(self.config.get("ip_geo_provider") or "auto").strip()
-
-        adv = self._get_advanced_config()
-        extra_blocked = parse_trigger_list(adv.get("extra_blocked_cidrs"))
-        allowed_targets = parse_trigger_list(adv.get("allowed_targets"))
-        show_resolved_list = bool(adv.get("show_resolved_ip_list", False))
-        show_per_packet_rtt = bool(adv.get("show_per_packet_rtt", False))
-        try:
-            ip_geo_timeout = max(1, min(int(adv.get("ip_geo_timeout", 4)), 10))
-        except (TypeError, ValueError):
-            ip_geo_timeout = 4
-        geo_proxy = str(adv.get("geo_proxy") or "").strip()
-        ping_backend = str(adv.get("ping_backend") or "auto").strip().lower()
-        if ping_backend not in {"auto", "builtin", "system"}:
-            ping_backend = "auto"
+        opts = self._read_runtime_options()
+        primary_cmd = self._get_primary_trigger()
 
         req, err_msg = parse_ping_args(
             raw_args,
-            default_count=default_count,
-            max_count=max_count,
+            default_count=opts.default_count,
+            max_count=opts.max_count,
+            allow_custom_dns=opts.allow_custom_dns_command,
+            primary_cmd=primary_cmd,
         )
         if err_msg or req is None:
-            yield self._make_text_result(event, err_msg or "参数解析失败，请发送 --help 查看用法。")
+            yield self._make_text_result(
+                event,
+                err_msg or "参数解析失败，请发送 --help 查看用法。",
+                use_markdown=opts.use_markdown,
+            )
             return
 
         if req.help_requested:
             help_text = format_help_message(
-                self._get_primary_trigger(),
-                default_count=default_count,
-                max_count=max_count,
-                use_markdown=use_md,
+                primary_cmd,
+                default_count=opts.default_count,
+                max_count=opts.max_count,
+                allow_custom_dns=opts.allow_custom_dns_command,
+                default_dns_label=opts.default_dns_label,
+                use_markdown=opts.use_markdown,
             )
-            yield self._make_text_result(event, help_text)
+            yield self._make_text_result(event, help_text, use_markdown=opts.use_markdown)
             return
 
         try:
             async with self._semaphore:
                 result = await self._service.execute_ping(
                     req,
-                    timeout_seconds=timeout_seconds,
-                    block_local_ip=block_local_ip,
-                    extra_blocked_cidrs=extra_blocked,
-                    allowed_targets=allowed_targets,
-                    show_ip_location=show_ip_location,
-                    ip_geo_provider=ip_geo_provider,
-                    ip_geo_timeout=ip_geo_timeout,
-                    geo_proxy=geo_proxy,
-                    ping_backend=ping_backend,  # type: ignore[arg-type]
+                    timeout_seconds=opts.timeout_seconds,
+                    block_local_ip=opts.block_local_ip,
+                    extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                    allowed_targets=opts.allowed_targets,
+                    show_ip_location=opts.show_ip_location,
+                    ip_geo_provider=opts.ip_geo_provider,
+                    ip_geo_timeout=opts.ip_geo_timeout,
+                    geo_proxy=opts.geo_proxy,
+                    ping_backend=opts.ping_backend,
+                    default_dns_server=opts.default_dns_server,
+                    dns_timeout=opts.dns_timeout,
                 )
         except Exception as exc:
             logger.error("执行 Ping 时发生未预期异常: %s", exc)
-            yield self._make_text_result(event, f"Ping 执行异常：{exc}")
+            yield self._make_text_result(
+                event,
+                f"Ping 执行异常：{exc}",
+                use_markdown=opts.use_markdown,
+            )
             return
 
         formatted = format_ping_result(
             result,
-            use_markdown=use_md,
-            show_ip_location=show_ip_location,
-            show_resolved_ip_list=show_resolved_list,
-            show_per_packet_rtt=show_per_packet_rtt,
+            use_markdown=opts.use_markdown,
+            show_ip_location=opts.show_ip_location,
+            show_resolved_ip_list=opts.show_resolved_ip_list,
+            show_per_packet_rtt=opts.show_per_packet_rtt,
         )
-        yield self._make_text_result(event, formatted)
+        yield self._make_text_result(event, formatted, use_markdown=opts.use_markdown)
 
     @filter.command("ping")
     async def ping_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """本地 Ping 测速指令，支持 -4/-6 与 -c 次数参数（默认 /ping，可在配置中修改）。"""
-        # Re-sync filters in case trigger_commands was edited without a full plugin reload
+        """本地 Ping 测速指令，支持 -4/-6、-c 次数与 -d 自定义 DNS（默认 /ping，可在配置中修改）。"""
         self._sync_command_filters()
         if not self._is_registered_command_allowed(event):
             return

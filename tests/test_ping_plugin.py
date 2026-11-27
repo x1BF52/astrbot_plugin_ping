@@ -45,6 +45,9 @@ def _load_module(module_name: str, file_path: Path):
 
 
 _ensure_aiohttp_stub()
+_pkg = types.ModuleType("astrbot_plugin_ping")
+_pkg.__path__ = [str(PLUGIN_ROOT)]
+sys.modules["astrbot_plugin_ping"] = _pkg
 ping_service = _load_module("astrbot_plugin_ping.ping_service", PLUGIN_ROOT / "ping_service.py")
 
 
@@ -559,6 +562,188 @@ class TestBuiltinIcmpAndBackendDispatch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["status"], "ok")
             m_bi.assert_awaited_once()
             m_sys.assert_not_awaited()
+
+    async def test_fatal_ping_error_cancels_slow_geo_lookup(self):
+        import asyncio
+        import time
+
+        service = ping_service.PingService(AsyncMock())
+        req = ping_service.PingRequest(raw_target="example.com", host="example.com", count=2)
+        cancelled = False
+
+        async def slow_geo(*args, **kwargs):
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(5.0)
+                return ping_service.IpGeoInfo(location="never"), False
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+        async def fast_perm_fail(*args, **kwargs):
+            await asyncio.sleep(0)
+            return {"status": "permission_denied", "error_message": "no perm"}
+
+        start = time.monotonic()
+        with (
+            patch.object(service, "resolve_target", AsyncMock(return_value=(["1.1.1.1"], None))),
+            patch.object(service, "_run_ping_probe", side_effect=fast_perm_fail),
+            patch.object(service, "lookup_ip_location", side_effect=slow_geo),
+        ):
+            res = await service.execute_ping(req, show_ip_location=True)
+
+        self.assertEqual(res.status, "permission_denied")
+        self.assertTrue(cancelled)
+        self.assertLess(time.monotonic() - start, 1.0)
+
+
+class TestCustomDnsParsingWireAndSecurity(unittest.IsolatedAsyncioTestCase):
+    def test_parse_ping_args_dns_flags_and_at_syntax(self):
+        for raw, expected_dns in (
+            ("-d 223.5.5.5 example.com", "223.5.5.5"),
+            ("-dns ali -4 -c 3 example.com", "ali"),
+            ("--dns=8.8.8.8 example.com", "8.8.8.8"),
+            ("-d=https://dns.alidns.com/dns-query example.com", "https://dns.alidns.com/dns-query"),
+            ("@1.1.1.1 example.com", "1.1.1.1"),
+            ("example.com @cf", "cf"),
+        ):
+            req, err = ping_service.parse_ping_args(raw, default_count=4, max_count=10)
+            self.assertIsNone(err, msg=f"Failed for {raw}: {err}")
+            assert req is not None
+            self.assertEqual(req.host, "example.com")
+            self.assertEqual(req.dns_override, expected_dns)
+
+        # Disabled by admin
+        req, err = ping_service.parse_ping_args(
+            "-d 8.8.8.8 example.com",
+            allow_custom_dns=False,
+        )
+        self.assertIsNone(req)
+        self.assertIn("禁用", err or "")
+
+        # Duplicate DNS
+        req, err = ping_service.parse_ping_args("-d 8.8.8.8 @1.1.1.1 example.com")
+        self.assertIsNone(req)
+        self.assertIn("重复", err or "")
+
+        # Missing DNS value
+        req, err = ping_service.parse_ping_args("-d -4 example.com")
+        self.assertIsNone(req)
+        self.assertIn("缺少", err or "")
+
+    def test_parse_dns_spec_presets_ips_and_doh(self):
+        spec, err = ping_service.parse_dns_spec("ali")
+        self.assertIsNone(err)
+        assert spec is not None
+        self.assertEqual(spec.transport, "udp")
+        self.assertEqual(spec.host, "223.5.5.5")
+        self.assertEqual(spec.port, 53)
+        self.assertTrue(spec.is_custom)
+
+        spec, err = ping_service.parse_dns_spec("tcp://8.8.8.8:5353")
+        self.assertIsNone(err)
+        assert spec is not None
+        self.assertEqual(spec.transport, "tcp")
+        self.assertEqual(spec.host, "8.8.8.8")
+        self.assertEqual(spec.port, 5353)
+
+        spec, err = ping_service.parse_dns_spec("[2400:3200::1]:53")
+        self.assertIsNone(err)
+        assert spec is not None
+        self.assertEqual(spec.host, "2400:3200::1")
+        self.assertEqual(spec.port, 53)
+
+        spec, err = ping_service.parse_dns_spec("https://dns.alidns.com/dns-query")
+        self.assertIsNone(err)
+        assert spec is not None
+        self.assertEqual(spec.transport, "doh")
+        self.assertEqual(spec.host, "dns.alidns.com")
+
+        # Reject plain HTTP DoH
+        spec, err = ping_service.parse_dns_spec("http://127.0.0.1/dns-query")
+        self.assertIsNone(spec)
+        self.assertIn("不支持", err or "")
+
+        # resolve_dns_preset helper
+        self.assertEqual(ping_service.resolve_dns_preset("alidns", ""), "223.5.5.5")
+        self.assertEqual(ping_service.resolve_dns_preset("custom", "192.168.1.2:5353"), "192.168.1.2:5353")
+
+    def test_dns_wire_query_and_response_parser(self):
+        import ipaddress
+        import struct
+
+        txid, query = ping_service.build_dns_query("example.com", 1, txid=0x4321)
+        self.assertEqual(txid, 0x4321)
+        self.assertEqual(query[:2], b"\x43\x21")
+
+        # Construct a valid DNS response with pointer-compressed answer pointing to offset 12
+        q_section = query[12:]
+        resp_header = struct.pack("!HHHHHH", 0x4321, 0x8180, 1, 1, 0, 0)
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + ipaddress.IPv4Address("93.184.216.34").packed
+        ips, rcode, truncated = ping_service.parse_dns_response(
+            resp_header + q_section + answer,
+            expected_txid=0x4321,
+            expected_qtype=1,
+        )
+        self.assertEqual(ips, ["93.184.216.34"])
+        self.assertEqual(rcode, 0)
+        self.assertFalse(truncated)
+
+        # NXDOMAIN response
+        nx_header = struct.pack("!HHHHHH", 0x4321, 0x8183, 1, 0, 0, 0)
+        ips, rcode, _ = ping_service.parse_dns_response(
+            nx_header + q_section,
+            expected_txid=0x4321,
+            expected_qtype=1,
+        )
+        self.assertEqual(ips, [])
+        self.assertEqual(rcode, 3)
+
+    async def test_user_dns_ssrf_blocked_but_backend_lan_dns_allowed(self):
+        service = ping_service.PingService(AsyncMock())
+
+        # User trying to override DNS with a local/private IP must be blocked
+        req_user = ping_service.PingRequest(
+            raw_target="example.com",
+            host="example.com",
+            dns_override="192.168.1.1",
+            count=2,
+        )
+        res_blocked = await service.execute_ping(req_user, block_local_ip=True, show_ip_location=False)
+        self.assertEqual(res_blocked.status, "blocked")
+        self.assertIn("DNS", res_blocked.error_message)
+
+        # Admin-configured LAN DNS in backend is trusted and allowed, and shows DNS label
+        req_admin = ping_service.PingRequest(raw_target="example.com", host="example.com", count=2)
+        fake_ok = {
+            "status": "ok",
+            "sent": 2,
+            "received": 2,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "min_ms": 10.0,
+            "avg_ms": 11.0,
+            "max_ms": 12.0,
+            "ttl": 55,
+            "rtts_ms": [10.0, 12.0],
+            "error_message": "",
+        }
+        with (
+            patch.object(service, "resolve_target", AsyncMock(return_value=(["93.184.216.34"], None))),
+            patch.object(service, "_run_ping_probe", AsyncMock(return_value=fake_ok)),
+        ):
+            res_ok = await service.execute_ping(
+                req_admin,
+                block_local_ip=True,
+                show_ip_location=False,
+                default_dns_server="192.168.1.2:5353",
+            )
+        self.assertTrue(res_ok.ok)
+        self.assertEqual(res_ok.dns_server, "192.168.1.2:5353")
+        plain = ping_service.format_ping_result(res_ok, use_markdown=False, show_ip_location=False)
+        md = ping_service.format_ping_result(res_ok, use_markdown=True, show_ip_location=False)
+        self.assertIn("使用 DNS：192.168.1.2:5353", plain)
+        self.assertIn("- **使用 DNS**：`192.168.1.2:5353`", md)
 
 
 class TestMockAstrBotPluginIntegration(unittest.IsolatedAsyncioTestCase):
