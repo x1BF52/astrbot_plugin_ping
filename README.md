@@ -4,7 +4,7 @@
 
 ## 功能特性
 
-- **跨平台本地 ICMP Ping**：基于系统原生 `ping`（异步子进程调用，无 `shell=True`，兼容 Windows 中英文输出、Linux `iputils-ping` / Alpine BusyBox、macOS BSD `ping`/`ping6`）。
+- **内置纯 Python ICMP Ping（开箱即用，无需安装 `ping` 命令）**：内置基于 Python 标准库 `socket` 的纯 Python ICMP / ICMPv6 探测引擎（优先无特权 `SOCK_DGRAM` ICMP 套接字，自动回退 `SOCK_RAW`），在精简 Docker 容器（未装 `iputils-ping`）中也可直接开箱即用；同时保留系统 `ping` 自动回退（Windows 自动优先原生 `ping.exe`，Linux/macOS 权限受限时自动回退系统 `ping`）。
 - **完整诊断信息**：展示 DNS 解析后的目标 IP 与协议族（IPv4/IPv6）、发包/收包/丢包统计与丢包率、最小/平均/最大往返延迟（RTT）与 TTL；支持解析失败、全超时、容器缺权限等清晰提示。
 - **灵活参数控制**：
   - 强制协议族：`-4` / `--v4` / `v4`（仅 IPv4）、`-6` / `--v6` / `v6`（仅 IPv6）。
@@ -91,6 +91,7 @@ IP 位置：美国 | Edgecast Inc. (AS15133)
 | `default_count` | `int` | `4` | 未指定次数时的默认 Ping 次数（1 ~ 10） |
 | `max_count` | `int` | `10` | 允许用户单次指定的最大 Ping 次数（1 ~ 20） |
 | `timeout_seconds` | `int` | `3` | 单包超时时间（秒，1 ~ 10） |
+| `advanced.ping_backend` | `string` | `"auto"` | Ping 探测引擎：`auto`（自动：Linux/Docker 优先内置纯 Python ICMP，Windows 优先系统 `ping`）/ `builtin`（仅内置纯 Python ICMP）/ `system`（仅系统 `ping`） |
 | `advanced.extra_blocked_cidrs` | `list` | `[]` | 额外禁止 Ping 的 IP 或 CIDR 网段 |
 | `advanced.allowed_targets` | `list` | `[]` | 允许绕过本地 IP 拦截的白名单域名、IP 或 CIDR |
 | `advanced.show_resolved_ip_list` | `bool` | `false` | 域名解析出多个 IP 时是否附带展示其他备选 IP |
@@ -100,10 +101,12 @@ IP 位置：美国 | Edgecast Inc. (AS15133)
 
 ## Docker / 容器环境说明
 
-本插件调用宿主机/容器内的系统 `ping` 命令执行 ICMP 探测：
+本插件已**内置纯 Python ICMP/ICMPv6 探测引擎**，在官方精简 Docker 镜像中**无需再手动安装 `iputils-ping`**：
 
-1. 若使用极简容器镜像导致提示未找到 `ping`，请在容器内安装 `iputils-ping`（Debian/Ubuntu：`apt-get install -y iputils-ping`；Alpine：`apk add iputils`）。
-2. 若容器无 ICMP 权限导致提示 `Operation not permitted`，可在 Docker 启动参数中授予 `NET_RAW` 能力（`--cap-add=NET_RAW`）或在宿主机配置 `net.ipv4.ping_group_range`。
+1. 默认 `auto` 模式下，Linux / Docker 环境会优先使用内置无特权 ICMP 套接字（`SOCK_DGRAM` + `IPPROTO_ICMP`）或原始套接字（`SOCK_RAW`），并在套接字权限受限时自动回退到系统 `ping` 命令。
+2. 仅当宿主机/容器同时禁用了 `NET_RAW` 能力与 `net.ipv4.ping_group_range` 且未安装 `ping` 时才会提示权限不足；此时可在 Docker 启动参数中任选其一授予权限：
+   - `--cap-add=NET_RAW`
+   - 或 `--sysctl net.ipv4.ping_group_range="0 2147483647"`
 
 ## 本地测试（无需安装 AstrBot）
 
@@ -116,7 +119,7 @@ python -m unittest discover -s tests -v
 本插件的代码实现、配置 Schema、单元测试及说明文档均由 AI 辅助生成与整理。  
 使用前请注意：
 
-1. 本插件通过系统原生 `ping` 命令执行**本地网络探测**，在公网群聊开放使用时建议保持「阻止本地/内网/保留 IP」开关开启，并合理设置最大 Ping 次数，以防止机器人被用于内网探测或资源滥用。
+1. 本插件通过内置 ICMP 套接字或系统原生 `ping` 命令执行**本地网络探测**，在公网群聊开放使用时建议保持「阻止本地/内网/保留 IP」开关开启，并合理设置最大 Ping 次数，以防止机器人被用于内网探测或资源滥用。
 2. IP 地理位置与运营商信息来源于公开免费的第三方接口（`ip-api.com`、`ipwho.is`、`ipinfo.io`），其准确度、可用性与速率限制取决于对应服务商状态，不作 SLA 稳定性保证；如不希望向外发起额外查询，可在配置页关闭「回传解析 IP 的地理位置与运营商」。
 3. 开源代码请在自行审查后部署于可信环境，作者与贡献者不对外部服务变动、网络策略限制或不当使用产生的风险承担责任。
 

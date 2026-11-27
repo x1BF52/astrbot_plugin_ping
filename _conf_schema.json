@@ -89,6 +89,27 @@
     "type": "object",
     "hint": "自定义黑白名单、展示细节与代理配置。",
     "items": {
+      "ping_backend": {
+        "description": "Ping 探测引擎",
+        "type": "string",
+        "default": "auto",
+        "options": [
+          "auto",
+          "builtin",
+          "system"
+        ],
+        "labels": [
+          "自动选择（推荐：Linux/Docker 优先内置纯 Python ICMP，Windows 优先系统 ping）",
+          "仅内置纯 Python ICMP（无需系统安装 ping 命令）",
+          "仅系统 ping 命令"
+        ],
+        "subtitles": [
+          "无需在容器内安装 iputils-ping，权限受限时自动回退系统 ping",
+          "支持无特权 ICMP DGRAM 与 RAW 套接字，兼容 IPv4/IPv6",
+          "强制调用操作系统自带的 ping / ping6 可执行文件"
+        ],
+        "hint": "默认自动模式即可覆盖 Docker 精简镜像（无 ping 命令）、Linux、macOS 与 Windows。"
+      },
       "extra_blocked_cidrs": {
         "description": "额外禁止 Ping 的 IP 或 CIDR 网段",
         "type": "list",

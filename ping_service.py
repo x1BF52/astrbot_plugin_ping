@@ -6,13 +6,17 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+import errno
 import ipaddress
 import locale
 import os
 import re
+import secrets
+import select
 import shlex
 import shutil
 import socket
+import struct
 import sys
 import time
 from typing import Any, Literal
@@ -21,6 +25,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 IpVersionMode = Literal["auto", "v4", "v6"]
+PingBackendMode = Literal["auto", "builtin", "system"]
 
 _LOCAL_HOSTNAMES = frozenset(
     {
@@ -715,6 +720,395 @@ def _extract_short_error(text: str) -> str:
     return "未知错误"
 
 
+_ICMP_V4_ECHO_REQUEST = 8
+_ICMP_V4_ECHO_REPLY = 0
+_ICMP_V6_ECHO_REQUEST = 128
+_ICMP_V6_ECHO_REPLY = 129
+_ICMP_PAYLOAD_MAGIC = b"ASTP"
+_BUILTIN_PING_INTERVAL_SECONDS = 0.25
+
+_SOCKET_FALLBACK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EPROTONOSUPPORT", None),
+        getattr(errno, "ESOCKTNOSUPPORT", None),
+        getattr(errno, "EAFNOSUPPORT", None),
+        getattr(errno, "EINVAL", None),
+        10013,  # WSAEACCES
+        10043,  # WSAEPROTONOSUPPORT
+        10044,  # WSAESOCKTNOSUPPORT
+        10047,  # WSAEAFNOSUPPORT
+    )
+    if code is not None
+)
+
+_SOCKET_UNREACHABLE_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+        getattr(errno, "ENETDOWN", None),
+        getattr(errno, "EHOSTDOWN", None),
+        getattr(errno, "EADDRNOTAVAIL", None),
+        10049,  # WSAEADDRNOTAVAIL
+        10050,  # WSAENETDOWN
+        10051,  # WSAENETUNREACH
+        10064,  # WSAEHOSTDOWN
+        10065,  # WSAEHOSTUNREACH
+    )
+    if code is not None
+)
+
+
+def _icmp_checksum(data: bytes) -> int:
+    """Compute RFC 1071 16-bit one's complement checksum for ICMPv4 packets."""
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for idx in range(0, len(data), 2):
+        total += (data[idx] << 8) + data[idx + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def build_icmp_echo_packet(
+    *,
+    is_ipv6: bool,
+    ident: int,
+    seq: int,
+    payload: bytes,
+) -> bytes:
+    """Construct an ICMPv4 or ICMPv6 Echo Request packet."""
+    icmp_type = _ICMP_V6_ECHO_REQUEST if is_ipv6 else _ICMP_V4_ECHO_REQUEST
+    ident_16 = ident & 0xFFFF
+    seq_16 = seq & 0xFFFF
+    header = struct.pack("!BBHHH", icmp_type, 0, 0, ident_16, seq_16)
+    if is_ipv6:
+        # Per RFC 3542 Section 3.1, the OS kernel computes and fills the ICMPv6 checksum.
+        return header + payload
+    checksum = _icmp_checksum(header + payload)
+    return struct.pack("!BBHHH", icmp_type, 0, checksum, ident_16, seq_16) + payload
+
+
+def parse_icmp_echo_reply(
+    data: bytes,
+    *,
+    is_ipv6: bool,
+    expect_ident: int | None,
+    expect_seq: int,
+    expect_payload: bytes,
+) -> tuple[bool, int | None]:
+    """Validate an ICMP/ICMPv6 Echo Reply packet and return (matched, ttl)."""
+    ttl: int | None = None
+    if is_ipv6:
+        icmp_part = data
+        expected_type = _ICMP_V6_ECHO_REPLY
+    else:
+        expected_type = _ICMP_V4_ECHO_REPLY
+        # Raw sockets (and macOS DGRAM ICMP sockets) prepend the IPv4 header (version nibble 4).
+        # Linux DGRAM ICMP sockets strip the IPv4 header, so byte 0 is the ICMP type (0).
+        if len(data) >= 28 and (data[0] >> 4) == 4 and data[9] == socket.IPPROTO_ICMP:
+            ihl = (data[0] & 0x0F) * 4
+            if ihl < 20 or len(data) < ihl + 8:
+                return False, None
+            ttl = data[8]
+            icmp_part = data[ihl:]
+        else:
+            icmp_part = data
+
+    if len(icmp_part) < 8:
+        return False, None
+    icmp_type, icmp_code, _csum, reply_id, reply_seq = struct.unpack("!BBHHH", icmp_part[:8])
+    if icmp_type != expected_type or icmp_code != 0:
+        return False, None
+    if reply_seq != (expect_seq & 0xFFFF):
+        return False, None
+    if expect_ident is not None and reply_id != (expect_ident & 0xFFFF):
+        return False, None
+    if icmp_part[8:] != expect_payload:
+        return False, None
+    return True, ttl
+
+
+def _configure_ttl_ancillary(sock: socket.socket, *, is_ipv6: bool) -> None:
+    """Enable kernel ancillary TTL/HopLimit metadata on ICMP sockets when supported."""
+    try:
+        if is_ipv6:
+            opt = getattr(socket, "IPV6_RECVHOPLIMIT", None)
+            if opt is not None:
+                sock.setsockopt(socket.IPPROTO_IPV6, opt, 1)
+        else:
+            opt = getattr(socket, "IP_RECVTTL", 12 if sys.platform.startswith("linux") else None)
+            if opt is not None:
+                sock.setsockopt(socket.IPPROTO_IP, opt, 1)
+    except OSError:
+        pass
+
+
+def _extract_ttl_from_ancdata(
+    ancdata: list[tuple[int, int, bytes]],
+    *,
+    is_ipv6: bool,
+) -> int | None:
+    """Extract IPv4 TTL or IPv6 HopLimit from recvmsg ancillary control messages."""
+    v4_ttl_types = {
+        t
+        for t in (
+            getattr(socket, "IP_TTL", None),
+            getattr(socket, "IP_RECVTTL", None),
+            2,  # IP_TTL on Linux
+            12,  # IP_RECVTTL on Linux
+        )
+        if t is not None
+    }
+    v6_hop_types = {
+        t
+        for t in (
+            getattr(socket, "IPV6_HOPLIMIT", None),
+            getattr(socket, "IPV6_RECVHOPLIMIT", None),
+        )
+        if t is not None
+    }
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        matched = (
+            (is_ipv6 and cmsg_level == socket.IPPROTO_IPV6 and cmsg_type in v6_hop_types)
+            or (not is_ipv6 and cmsg_level == socket.IPPROTO_IP and cmsg_type in v4_ttl_types)
+        )
+        if not matched:
+            continue
+        if len(cmsg_data) >= 4:
+            val = struct.unpack("=i", cmsg_data[:4])[0]
+            if 0 < val <= 255:
+                return int(val)
+        elif len(cmsg_data) == 1:
+            val = cmsg_data[0]
+            if 0 < val <= 255:
+                return int(val)
+    return None
+
+
+def _build_icmp_target_sockaddr(ip_str: str, *, is_ipv6: bool) -> tuple[Any, ...]:
+    """Return the socket address tuple suitable for sendto() on ICMP/ICMPv6 sockets."""
+    if is_ipv6 and "%" in ip_str:
+        infos = socket.getaddrinfo(ip_str, 0, socket.AF_INET6, socket.SOCK_DGRAM)
+        if infos:
+            return infos[0][4]
+    return (ip_str, 0)
+
+
+def _sender_matches_target(
+    sender_addr: Any,
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Return True if the packet source address matches the expected target IP."""
+    if not sender_addr or not isinstance(sender_addr, tuple):
+        return False
+    sender_host = str(sender_addr[0] or "").split("%", 1)[0]
+    try:
+        sender_ip = ipaddress.ip_address(sender_host)
+    except ValueError:
+        return False
+    return sender_ip == target_ip
+
+
+def _run_builtin_icmp_sync(
+    ip_str: str,
+    *,
+    is_ipv6: bool,
+    count: int,
+    timeout_seconds: int,
+    interval_seconds: float = _BUILTIN_PING_INTERVAL_SECONDS,
+) -> dict[str, Any]:
+    """Execute pure-Python ICMP/ICMPv6 Echo probes using DGRAM (unprivileged) or RAW sockets."""
+    family = socket.AF_INET6 if is_ipv6 else socket.AF_INET
+    proto = socket.IPPROTO_ICMPV6 if is_ipv6 else socket.IPPROTO_ICMP
+    target_ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    target_sockaddr = _build_icmp_target_sockaddr(ip_str, is_ipv6=is_ipv6)
+
+    ident = secrets.randbits(16)
+    nonce = secrets.token_bytes(8)
+    last_perm_error = ""
+
+    # Try unprivileged ICMP datagram socket first (works in Docker/macOS/modern Linux without root),
+    # then fall back to raw ICMP socket (works as root or with CAP_NET_RAW).
+    for mode_name, sock_type in (("dgram", socket.SOCK_DGRAM), ("raw", socket.SOCK_RAW)):
+        try:
+            sock = socket.socket(family, sock_type, proto)
+        except PermissionError as exc:
+            last_perm_error = str(exc)
+            continue
+        except OSError as exc:
+            if exc.errno in _SOCKET_FALLBACK_ERRNOS:
+                last_perm_error = str(exc)
+                continue
+            return {
+                "status": "error",
+                "error_message": f"创建内置 ICMP 套接字失败：{exc}",
+            }
+
+        try:
+            sock.setblocking(False)
+            _configure_ttl_ancillary(sock, is_ipv6=is_ipv6)
+
+            rtts_ms: list[float] = []
+            ttl: int | None = None
+            sent = 0
+            retry_next_mode = False
+            use_recvmsg = hasattr(sock, "recvmsg")
+
+            for seq in range(1, count + 1):
+                send_ts = time.perf_counter()
+                # 56-byte standard ping payload with unique per-run nonce to isolate concurrent pings
+                payload = (
+                    _ICMP_PAYLOAD_MAGIC
+                    + nonce
+                    + struct.pack("!dI", send_ts, seq)
+                    + b"0123456789abcdef" * 2
+                )
+                packet = build_icmp_echo_packet(
+                    is_ipv6=is_ipv6,
+                    ident=ident,
+                    seq=seq,
+                    payload=payload,
+                )
+
+                try:
+                    sock.sendto(packet, target_sockaddr)
+                except PermissionError as exc:
+                    if seq == 1:
+                        last_perm_error = str(exc)
+                        retry_next_mode = True
+                        break
+                    return {
+                        "status": "permission_denied",
+                        "error_message": f"内置 ICMP 发送被拒绝：{exc}",
+                    }
+                except OSError as exc:
+                    if seq == 1 and exc.errno in _SOCKET_FALLBACK_ERRNOS:
+                        last_perm_error = str(exc)
+                        retry_next_mode = True
+                        break
+                    if exc.errno in _SOCKET_UNREACHABLE_ERRNOS:
+                        return {
+                            "status": "error",
+                            "sent": seq,
+                            "received": len(rtts_ms),
+                            "lost": seq - len(rtts_ms),
+                            "loss_pct": 100.0 if not rtts_ms else round(((seq - len(rtts_ms)) / seq) * 100.0, 1),
+                            "error_message": "目标网络或主机不可达，可能是当前主机未启用 IPv6 或无可用路由。",
+                        }
+                    return {
+                        "status": "error",
+                        "error_message": f"内置 ICMP 发送失败：{exc}",
+                    }
+
+                sent += 1
+                deadline = send_ts + float(timeout_seconds)
+                got_reply = False
+
+                while True:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        break
+                    try:
+                        readable, _, _ = select.select([sock], [], [], remaining)
+                    except OSError:
+                        break
+                    if not readable:
+                        break
+
+                    try:
+                        ancdata: list[tuple[int, int, bytes]] = []
+                        if use_recvmsg:
+                            raw_data, ancdata, _flags, sender_addr = sock.recvmsg(4096, 1024)
+                        else:
+                            raw_data, sender_addr = sock.recvfrom(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+
+                    recv_ts = time.perf_counter()
+                    if not _sender_matches_target(sender_addr, target_ip_obj):
+                        continue
+
+                    matched, hdr_ttl = parse_icmp_echo_reply(
+                        raw_data,
+                        is_ipv6=is_ipv6,
+                        expect_ident=ident if mode_name == "raw" else None,
+                        expect_seq=seq,
+                        expect_payload=payload,
+                    )
+                    if matched:
+                        rtt_ms = max(0.01, round((recv_ts - send_ts) * 1000.0, 2))
+                        rtts_ms.append(rtt_ms)
+                        if ttl is None:
+                            ttl = (
+                                hdr_ttl
+                                if hdr_ttl is not None
+                                else _extract_ttl_from_ancdata(ancdata, is_ipv6=is_ipv6)
+                            )
+                        got_reply = True
+                        break
+
+                if seq < count and got_reply:
+                    sleep_for = interval_seconds - (time.perf_counter() - send_ts)
+                    if sleep_for > 0:
+                        time.sleep(min(sleep_for, interval_seconds))
+
+            if retry_next_mode:
+                continue
+
+            received = len(rtts_ms)
+            lost = max(0, sent - received)
+            loss_pct = round((lost / sent) * 100.0, 1) if sent > 0 else 100.0
+            min_ms = min(rtts_ms) if rtts_ms else None
+            max_ms = max(rtts_ms) if rtts_ms else None
+            avg_ms = round(sum(rtts_ms) / len(rtts_ms), 2) if rtts_ms else None
+            mdev_ms: float | None = None
+            if len(rtts_ms) > 1 and avg_ms is not None:
+                variance = sum((x - avg_ms) ** 2 for x in rtts_ms) / len(rtts_ms)
+                mdev_ms = round(variance**0.5, 2)
+
+            if received == 0:
+                status = "timeout"
+            elif lost > 0:
+                status = "partial_loss"
+            else:
+                status = "ok"
+
+            return {
+                "status": status,
+                "sent": sent,
+                "received": received,
+                "lost": lost,
+                "loss_pct": loss_pct,
+                "min_ms": min_ms,
+                "avg_ms": avg_ms,
+                "max_ms": max_ms,
+                "mdev_ms": mdev_ms,
+                "ttl": ttl,
+                "rtts_ms": rtts_ms,
+                "error_message": "",
+            }
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    return {
+        "status": "permission_denied",
+        "error_message": (
+            "当前运行环境无内置 ICMP 套接字权限（需开启 CAP_NET_RAW 或 "
+            f"net.ipv4.ping_group_range）；底层错误：{last_perm_error or 'Operation not permitted'}"
+        ),
+    }
+
+
 class PingService:
     """Async local ping and IP geolocation service."""
 
@@ -737,6 +1131,7 @@ class PingService:
         ip_geo_provider: str = "auto",
         ip_geo_timeout: int = 4,
         geo_proxy: str = "",
+        ping_backend: PingBackendMode = "auto",
     ) -> PingResult:
         """Resolve target, enforce IP security checks, run local ping, and optionally query IP geo."""
         host = request.host
@@ -796,11 +1191,12 @@ class PingService:
         ip_version_label = "IPv6" if is_ipv6 else "IPv4"
 
         # 4. Run local ping and IP geolocation lookup concurrently
-        ping_coro = self._run_ping_subprocess(
+        ping_coro = self._run_ping_probe(
             selected_ip,
             is_ipv6=is_ipv6,
             count=request.count,
             timeout_seconds=timeout_seconds,
+            ping_backend=ping_backend,
         )
         if show_ip_location:
             geo_coro = self.lookup_ip_location(
@@ -915,6 +1311,110 @@ class PingService:
         if not resolved:
             return [], f"DNS 解析失败：未获取到 {host} 的有效 IP 地址。"
         return resolved, None
+
+    async def _run_builtin_icmp(
+        self,
+        ip_str: str,
+        *,
+        is_ipv6: bool,
+        count: int,
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        """Run the pure-Python ICMP/ICMPv6 implementation in a worker thread."""
+        overall_timeout = max(timeout_seconds * count + 6, 12)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    _run_builtin_icmp_sync,
+                    ip_str,
+                    is_ipv6=is_ipv6,
+                    count=count,
+                    timeout_seconds=timeout_seconds,
+                ),
+                timeout=overall_timeout,
+            )
+        except TimeoutError:
+            return {
+                "status": "timeout",
+                "sent": count,
+                "received": 0,
+                "lost": count,
+                "loss_pct": 100.0,
+                "error_message": f"内置 Ping 执行超过 {overall_timeout} 秒仍未返回。",
+            }
+
+    async def _run_ping_probe(
+        self,
+        ip_str: str,
+        *,
+        is_ipv6: bool,
+        count: int,
+        timeout_seconds: int,
+        ping_backend: PingBackendMode = "auto",
+    ) -> dict[str, Any]:
+        """Dispatch ping execution to builtin pure-Python ICMP and/or system ping binary."""
+        mode = (ping_backend or "auto").strip().lower()
+        if mode == "builtin":
+            return await self._run_builtin_icmp(
+                ip_str,
+                is_ipv6=is_ipv6,
+                count=count,
+                timeout_seconds=timeout_seconds,
+            )
+        if mode == "system":
+            return await self._run_ping_subprocess(
+                ip_str,
+                is_ipv6=is_ipv6,
+                count=count,
+                timeout_seconds=timeout_seconds,
+            )
+
+        # Auto mode:
+        # - On Windows, system ping.exe uses the native unprivileged IcmpSendEcho API.
+        # - On Linux/macOS/Docker, prefer built-in pure-Python ICMP (zero external `ping` binary
+        #   dependency), falling back to system `ping` when socket permissions are restricted.
+        if sys.platform == "win32":
+            sys_res = await self._run_ping_subprocess(
+                ip_str,
+                is_ipv6=is_ipv6,
+                count=count,
+                timeout_seconds=timeout_seconds,
+            )
+            if sys_res.get("status") not in {"tool_missing", "permission_denied"}:
+                return sys_res
+            return await self._run_builtin_icmp(
+                ip_str,
+                is_ipv6=is_ipv6,
+                count=count,
+                timeout_seconds=timeout_seconds,
+            )
+
+        builtin_res = await self._run_builtin_icmp(
+            ip_str,
+            is_ipv6=is_ipv6,
+            count=count,
+            timeout_seconds=timeout_seconds,
+        )
+        if builtin_res.get("status") != "permission_denied":
+            return builtin_res
+
+        sys_res = await self._run_ping_subprocess(
+            ip_str,
+            is_ipv6=is_ipv6,
+            count=count,
+            timeout_seconds=timeout_seconds,
+        )
+        if sys_res.get("status") != "tool_missing":
+            return sys_res
+
+        return {
+            "status": "permission_denied",
+            "error_message": (
+                "内置 ICMP 探测无套接字权限，且系统未安装 `ping` 命令。"
+                "如在 Docker 中运行，请授予 `CAP_NET_RAW` 权限（`--cap-add=NET_RAW`）"
+                '或开启 `net.ipv4.ping_group_range="0 2147483647"`。'
+            ),
+        }
 
     async def _run_ping_subprocess(
         self,

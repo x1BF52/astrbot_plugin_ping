@@ -397,7 +397,7 @@ class TestPingServiceFlowAndFormatting(unittest.IsolatedAsyncioTestCase):
         )
         with (
             patch.object(service, "resolve_target", AsyncMock(return_value=(["1.1.1.1"], None))),
-            patch.object(service, "_run_ping_subprocess", AsyncMock(return_value=fake_ping_data)),
+            patch.object(service, "_run_ping_probe", AsyncMock(return_value=fake_ping_data)),
             patch.object(service, "lookup_ip_location", AsyncMock(return_value=(fake_geo, False))),
         ):
             res = await service.execute_ping(req, show_ip_location=True)
@@ -414,6 +414,151 @@ class TestPingServiceFlowAndFormatting(unittest.IsolatedAsyncioTestCase):
         md = ping_service.format_ping_result(res, use_markdown=True, show_ip_location=True)
         self.assertIn("**Ping 结果**：`example.com`", md)
         self.assertIn("- **IP 位置**：美国 · Cloudflare (`AS13335`)", md)
+
+
+class TestBuiltinIcmpAndBackendDispatch(unittest.IsolatedAsyncioTestCase):
+    def test_build_and_parse_icmp_v4_reply_raw_and_dgram(self):
+        import socket
+        import struct
+
+        payload = b"ASTP12345678payload-data"
+        req_pkt = ping_service.build_icmp_echo_packet(
+            is_ipv6=False,
+            ident=0x1234,
+            seq=2,
+            payload=payload,
+        )
+        # RFC 1071 checksum over entire ICMPv4 packet must validate to 0
+        self.assertEqual(ping_service._icmp_checksum(req_pkt), 0)
+
+        # Build matching ICMPv4 Echo Reply (type=0, code=0)
+        reply_hdr = struct.pack("!BBHHH", 0, 0, 0, 0x1234, 2)
+        reply_csum = ping_service._icmp_checksum(reply_hdr + payload)
+        icmp_reply = struct.pack("!BBHHH", 0, 0, reply_csum, 0x1234, 2) + payload
+
+        # 1) Linux DGRAM ICMP socket strips IPv4 header
+        matched, ttl = ping_service.parse_icmp_echo_reply(
+            icmp_reply,
+            is_ipv6=False,
+            expect_ident=None,
+            expect_seq=2,
+            expect_payload=payload,
+        )
+        self.assertTrue(matched)
+        self.assertIsNone(ttl)
+
+        # 2) RAW socket (and macOS DGRAM) prepends 20-byte IPv4 header with TTL at byte 8
+        fake_ipv4_hdr = bytearray(20)
+        fake_ipv4_hdr[0] = 0x45  # version=4, IHL=5 (20 bytes)
+        fake_ipv4_hdr[8] = 54  # TTL=54
+        fake_ipv4_hdr[9] = socket.IPPROTO_ICMP
+        raw_reply = bytes(fake_ipv4_hdr) + icmp_reply
+
+        matched, ttl = ping_service.parse_icmp_echo_reply(
+            raw_reply,
+            is_ipv6=False,
+            expect_ident=0x1234,
+            expect_seq=2,
+            expect_payload=payload,
+        )
+        self.assertTrue(matched)
+        self.assertEqual(ttl, 54)
+
+        # 3) Mismatched ident or payload must be rejected
+        matched_bad_id, _ = ping_service.parse_icmp_echo_reply(
+            raw_reply,
+            is_ipv6=False,
+            expect_ident=0x9999,
+            expect_seq=2,
+            expect_payload=payload,
+        )
+        self.assertFalse(matched_bad_id)
+
+        matched_bad_payload, _ = ping_service.parse_icmp_echo_reply(
+            raw_reply,
+            is_ipv6=False,
+            expect_ident=0x1234,
+            expect_seq=2,
+            expect_payload=b"other",
+        )
+        self.assertFalse(matched_bad_payload)
+
+    def test_build_and_parse_icmp_v6_reply_and_ancillary_ttl(self):
+        import socket
+        import struct
+
+        payload = b"ASTP_V6_NONCE"
+        req_pkt = ping_service.build_icmp_echo_packet(
+            is_ipv6=True,
+            ident=0xABCD,
+            seq=3,
+            payload=payload,
+        )
+        self.assertEqual(req_pkt[0], 128)  # ICMPv6 Echo Request
+
+        v6_reply = struct.pack("!BBHHH", 129, 0, 0, 0xABCD, 3) + payload
+        matched, ttl = ping_service.parse_icmp_echo_reply(
+            v6_reply,
+            is_ipv6=True,
+            expect_ident=0xABCD,
+            expect_seq=3,
+            expect_payload=payload,
+        )
+        self.assertTrue(matched)
+        self.assertIsNone(ttl)
+
+        anc_v4 = [(socket.IPPROTO_IP, 2, struct.pack("=i", 61))]
+        self.assertEqual(ping_service._extract_ttl_from_ancdata(anc_v4, is_ipv6=False), 61)
+
+    async def test_probe_auto_prefers_builtin_on_linux_and_falls_back_on_perm_error(self):
+        service = ping_service.PingService(AsyncMock())
+        ok_data = {"status": "ok", "sent": 2, "received": 2, "lost": 0, "loss_pct": 0.0}
+        perm_data = {"status": "permission_denied", "error_message": "Operation not permitted"}
+        missing_data = {"status": "tool_missing", "error_message": "ping not found"}
+
+        # On Linux, auto mode uses builtin directly without requiring system ping binary
+        with (
+            patch.object(ping_service.sys, "platform", "linux"),
+            patch.object(service, "_run_builtin_icmp", AsyncMock(return_value=ok_data)) as m_bi,
+            patch.object(service, "_run_ping_subprocess", AsyncMock(return_value=missing_data)) as m_sys,
+        ):
+            res = await service._run_ping_probe("1.1.1.1", is_ipv6=False, count=2, timeout_seconds=3)
+            self.assertEqual(res["status"], "ok")
+            m_bi.assert_awaited_once()
+            m_sys.assert_not_awaited()
+
+        # On Linux, if builtin lacks socket permission, auto falls back to system ping
+        with (
+            patch.object(ping_service.sys, "platform", "linux"),
+            patch.object(service, "_run_builtin_icmp", AsyncMock(return_value=perm_data)),
+            patch.object(service, "_run_ping_subprocess", AsyncMock(return_value=ok_data)) as m_sys,
+        ):
+            res = await service._run_ping_probe("1.1.1.1", is_ipv6=False, count=2, timeout_seconds=3)
+            self.assertEqual(res["status"], "ok")
+            m_sys.assert_awaited_once()
+
+        # On Linux, if both builtin has no permission and system ping is missing, return clear guidance
+        with (
+            patch.object(ping_service.sys, "platform", "linux"),
+            patch.object(service, "_run_builtin_icmp", AsyncMock(return_value=perm_data)),
+            patch.object(service, "_run_ping_subprocess", AsyncMock(return_value=missing_data)),
+        ):
+            res = await service._run_ping_probe("1.1.1.1", is_ipv6=False, count=2, timeout_seconds=3)
+            self.assertEqual(res["status"], "permission_denied")
+            self.assertIn("CAP_NET_RAW", res["error_message"])
+            self.assertIn("ping_group_range", res["error_message"])
+
+        # Explicit builtin / system overrides
+        with (
+            patch.object(service, "_run_builtin_icmp", AsyncMock(return_value=ok_data)) as m_bi,
+            patch.object(service, "_run_ping_subprocess", AsyncMock(return_value=missing_data)) as m_sys,
+        ):
+            res = await service._run_ping_probe(
+                "1.1.1.1", is_ipv6=False, count=2, timeout_seconds=3, ping_backend="builtin"
+            )
+            self.assertEqual(res["status"], "ok")
+            m_bi.assert_awaited_once()
+            m_sys.assert_not_awaited()
 
 
 class TestMockAstrBotPluginIntegration(unittest.IsolatedAsyncioTestCase):

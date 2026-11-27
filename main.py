@@ -360,6 +360,9 @@ class PingPlugin(Star):
         except (TypeError, ValueError):
             ip_geo_timeout = 4
         geo_proxy = str(adv.get("geo_proxy") or "").strip()
+        ping_backend = str(adv.get("ping_backend") or "auto").strip().lower()
+        if ping_backend not in {"auto", "builtin", "system"}:
+            ping_backend = "auto"
 
         req, err_msg = parse_ping_args(
             raw_args,
@@ -392,6 +395,7 @@ class PingPlugin(Star):
                     ip_geo_provider=ip_geo_provider,
                     ip_geo_timeout=ip_geo_timeout,
                     geo_proxy=geo_proxy,
+                    ping_backend=ping_backend,  # type: ignore[arg-type]
                 )
         except Exception as exc:
             logger.error("执行 Ping 时发生未预期异常: %s", exc)

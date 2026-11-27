@@ -4,7 +4,7 @@ short_desc: 支持本地 ICMP Ping、IPv4/IPv6 指定、次数控制、本地 IP
 desc: |
   面向 AstrBot 的本地 Ping 网络诊断插件，默认使用 `/ping` 触发（支持在配置页自定义触发指令）。
   支持显示 DNS 解析 IP、丢包率、延迟统计（最小/平均/最大）与解析失败诊断；支持 `-4` / `-6` 强制 IPv4/IPv6、自定义 Ping 次数；内置本地/内网/保留 IP 安全拦截、IP 归属地/运营商查询开关以及 Markdown 输出开关。
-version: 1.0.0
+version: 1.1.0
 author: x1BF52
 repo: https://github.com/x1BF52/astrbot_plugin_ping
 social_link: https://github.com/x1BF52
