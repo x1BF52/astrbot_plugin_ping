@@ -413,32 +413,32 @@ class TestPingServiceFlowAndFormatting(unittest.IsolatedAsyncioTestCase):
             res = await service.execute_ping(req, show_ip_location=True)
 
         self.assertTrue(res.ok)
-        # Default: show_ip_isp=False hides ISP/ASN
+        # Default: show_ip_isp=True displays ISP and ASN for Ping
         plain = ping_service.format_ping_result(res, use_markdown=False, show_ip_location=True)
         self.assertIn("解析 IP：1.1.1.1 (IPv4)", plain)
-        self.assertIn("IP 位置：美国", plain)
-        self.assertNotIn("Cloudflare", plain)
-        self.assertNotIn("AS13335", plain)
+        self.assertIn("IP 位置：美国 | Cloudflare (AS13335)", plain)
         self.assertNotIn("**", plain)
 
-        # Explicit show_ip_isp=True displays ISP and ASN
-        plain_isp = ping_service.format_ping_result(
-            res, use_markdown=False, show_ip_location=True, show_ip_isp=True
+        # Explicit show_ip_isp=False hides ISP and ASN
+        plain_no_isp = ping_service.format_ping_result(
+            res, use_markdown=False, show_ip_location=True, show_ip_isp=False
         )
-        self.assertIn("IP 位置：美国 | Cloudflare (AS13335)", plain_isp)
+        self.assertIn("IP 位置：美国", plain_no_isp)
+        self.assertNotIn("Cloudflare", plain_no_isp)
+        self.assertNotIn("AS13335", plain_no_isp)
 
         plain_no_geo = ping_service.format_ping_result(res, use_markdown=False, show_ip_location=False)
         self.assertNotIn("IP 位置", plain_no_geo)
 
         md = ping_service.format_ping_result(res, use_markdown=True, show_ip_location=True)
         self.assertIn("**Ping 结果**：`example.com`", md)
-        self.assertIn("- **IP 位置**：美国", md)
-        self.assertNotIn("Cloudflare", md)
+        self.assertIn("- **IP 位置**：美国 · Cloudflare (`AS13335`)", md)
 
-        md_isp = ping_service.format_ping_result(
-            res, use_markdown=True, show_ip_location=True, show_ip_isp=True
+        md_no_isp = ping_service.format_ping_result(
+            res, use_markdown=True, show_ip_location=True, show_ip_isp=False
         )
-        self.assertIn("- **IP 位置**：美国 · Cloudflare (`AS13335`)", md_isp)
+        self.assertIn("- **IP 位置**：美国", md_no_isp)
+        self.assertNotIn("Cloudflare", md_no_isp)
 
 
 class TestBuiltinIcmpAndBackendDispatch(unittest.IsolatedAsyncioTestCase):
@@ -1397,39 +1397,42 @@ HOST: box                        Loss%   Snt   Last   Avg  Best  Wrst StDev
         self.assertIsNotNone(res.hops[1].geo)
         self.assertIsNotNone(res.hops[3].geo)
 
-        # Default: latency=False, loss=False, hop_isp=False, route_tag=True (location + route tag, aligned columns)
+        # Default: latency=False, loss=False, hop_isp=False, hop_asn=False, route_tag=False (ONLY geo location)
         plain = ping_service.format_mtr_result(res, use_markdown=False, show_ip_location=True)
         self.assertIn("MTR 路由追踪结果：1.1.1.1", plain)
         self.assertIn("<内网跳点>", plain)
-        self.assertIn("线路识别：电信 163 骨干", plain)
         self.assertIn("中国 广东 广州", plain)
         self.assertIn("美国 加利福尼亚 洛杉矶", plain)
+        self.assertNotIn("线路识别", plain)
         self.assertNotIn("China Telecom", plain)
-        self.assertNotIn("Cloudflare, Inc.", plain)
+        self.assertNotIn("Cloudflare", plain)
+        self.assertNotIn("AS4134", plain)
+        self.assertNotIn("AS13335", plain)
         self.assertNotIn("丢包", plain)
         self.assertNotIn("平均/最小/最大", plain)
 
-        # Check East-Asian display-width alignment of every column across header and all rows
+        # Check East-Asian display-width alignment of every column (default 3 columns)
         table_lines = [line for line in plain.splitlines() if line.startswith("跳数") or line.lstrip()[:1].isdigit()]
         self.assertEqual(len(table_lines), 5)
         col2_tokens = ["节点 IP", "<内网跳点>", "202.97.33.1", "*", "1.1.1.1"]
-        col3_tokens = ["线路", "内网", "电信 163", "-", "Cloudflare"]
-        col4_tokens = ["所在地", "内网", "中国 广东 广州", "-", "美国 加利福尼亚 洛杉矶"]
+        col3_tokens = ["所在地", "内网", "中国 广东 广州", "-", "美国 加利福尼亚 洛杉矶"]
         col2_offsets = [
             _display_width(line[: line.index(tok)])
             for line, tok in zip(table_lines, col2_tokens, strict=True)
         ]
         col3_offsets = [
-            _display_width(line[: line.index(c3, line.index(c2) + len(c2))])
-            for line, c2, c3 in zip(table_lines, col2_tokens, col3_tokens, strict=True)
-        ]
-        col4_offsets = [
             _display_width(line[: line.rindex(tok)])
-            for line, tok in zip(table_lines, col4_tokens, strict=True)
+            for line, tok in zip(table_lines, col3_tokens, strict=True)
         ]
         self.assertEqual(len(set(col2_offsets)), 1, f"Column 2 not aligned: {col2_offsets} {table_lines}")
         self.assertEqual(len(set(col3_offsets)), 1, f"Column 3 not aligned: {col3_offsets} {table_lines}")
-        self.assertEqual(len(set(col4_offsets)), 1, f"Column 4 not aligned: {col4_offsets} {table_lines}")
+
+        # Toggle route tag explicitly
+        plain_route = ping_service.format_mtr_result(
+            res, use_markdown=False, show_ip_location=True, show_route_tag=True
+        )
+        self.assertIn("线路识别：电信 163 骨干", plain_route)
+        self.assertIn("电信 163", plain_route)
 
         # Toggle loss only
         plain_loss = ping_service.format_mtr_result(
@@ -1439,7 +1442,16 @@ HOST: box                        Loss%   Snt   Last   Avg  Best  Wrst StDev
         self.assertIn("100.0%", plain_loss)
         self.assertNotIn("平均/最小/最大", plain_loss)
 
-        # Toggle latency + hop ISP
+        # Toggle ASN only (must show ASN column without ISP name)
+        plain_asn = ping_service.format_mtr_result(
+            res, use_markdown=False, show_ip_location=True, show_hop_asn=True
+        )
+        self.assertIn("ASN", plain_asn)
+        self.assertIn("AS4134", plain_asn)
+        self.assertIn("AS13335", plain_asn)
+        self.assertNotIn("China Telecom Backbone", plain_asn)
+
+        # Toggle latency + hop ISP (without ASN)
         plain_lat_isp = ping_service.format_mtr_result(
             res, use_markdown=False, show_ip_location=True, show_loss=False, show_latency=True, show_hop_isp=True
         )
@@ -1448,6 +1460,7 @@ HOST: box                        Loss%   Snt   Last   Avg  Best  Wrst StDev
         self.assertIn("12.4/11.9/13.1", plain_lat_isp)
         self.assertIn("China Telecom Backbone", plain_lat_isp)
         self.assertIn("Cloudflare, Inc.", plain_lat_isp)
+        self.assertNotIn("AS4134", plain_lat_isp)
 
         md = ping_service.format_mtr_result(res, use_markdown=True, show_ip_location=True)
         self.assertIn("```text", md)
@@ -1522,17 +1535,39 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(res1.nodes), 3)
         self.assertEqual(res1.nodes[0].country, "CN")  # sorted fastest first
 
-        # Default city_name_zh=True renders Chinese city & Chinese carrier names
+        # Default: show_carrier=False, show_asn=False -> location ONLY (with Chinese city names)
         plain = ping_service.format_multiping_result(res1, use_markdown=False)
         md = ping_service.format_multiping_result(res1, use_markdown=True)
         self.assertIn("多节点 Ping 结果：cloudflare.com", plain)
-        self.assertIn("中国·北京 (中国电信)", plain)
-        self.assertIn("日本·东京 (Linode)", plain)
-        self.assertIn("美国·芝加哥 (DigitalOcean)", plain)
+        self.assertIn("中国·北京：平均 3.0 ms", plain)
+        self.assertIn("日本·东京：平均 5.2 ms", plain)
+        self.assertIn("美国·芝加哥：平均 20.5 ms", plain)
+        self.assertNotIn("中国电信", plain)
+        self.assertNotIn("AS4134", plain)
         self.assertIn("**多节点 Ping 结果**：`cloudflare.com`", md)
 
+        # Independent switches: show_carrier / show_asn
+        plain_carrier = ping_service.format_multiping_result(
+            res1, use_markdown=False, show_carrier=True, show_asn=False
+        )
+        self.assertIn("中国·北京 (中国电信)", plain_carrier)
+        self.assertNotIn("AS4134", plain_carrier)
+
+        plain_asn = ping_service.format_multiping_result(
+            res1, use_markdown=False, show_carrier=False, show_asn=True
+        )
+        self.assertIn("中国·北京 (AS4134)", plain_asn)
+        self.assertNotIn("中国电信", plain_asn)
+
+        plain_both = ping_service.format_multiping_result(
+            res1, use_markdown=False, show_carrier=True, show_asn=True
+        )
+        self.assertIn("中国·北京 (中国电信 / AS4134)", plain_both)
+
         # city_name_zh=False keeps English city & carrier names
-        plain_en = ping_service.format_multiping_result(res1, use_markdown=False, city_name_zh=False)
+        plain_en = ping_service.format_multiping_result(
+            res1, use_markdown=False, city_name_zh=False, show_carrier=True
+        )
         self.assertIn("中国·Beijing (China Telecom)", plain_en)
         self.assertIn("日本·Tokyo (Linode)", plain_en)
         self.assertIn("美国·Chicago (DigitalOcean)", plain_en)
@@ -1591,18 +1626,26 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
             "dns_commands",
             "tcping_commands",
             "multiping_commands",
+            "mtcping_commands",
+            "cnping_commands",
             "mmtr_commands",
+            "cnmtr_commands",
             "http_commands",
             "multiping_provider",
             "output_markdown",
             "show_ip_isp",
+            "multiping_show_carrier",
+            "multiping_show_asn",
             "city_name_zh",
         ):
             self.assertIn(key, schema_data)
 
         self.assertTrue(schema_data["output_markdown"]["default"])
-        self.assertFalse(schema_data["show_ip_isp"]["default"])
+        self.assertTrue(schema_data["show_ip_isp"]["default"])
+        self.assertFalse(schema_data["multiping_show_carrier"]["default"])
+        self.assertFalse(schema_data["multiping_show_asn"]["default"])
         self.assertTrue(schema_data["city_name_zh"]["default"])
+        self.assertEqual(schema_data["multiping_default_nodes"]["default"], 0)
         self.assertIn("CN", schema_data["multiping_default_locations"]["default"])
         self.assertNotIn("GB", schema_data["multiping_default_locations"]["default"])
 
@@ -1611,7 +1654,13 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(adv_items["mtr_show_latency"]["default"])
         self.assertFalse(adv_items["mtr_show_loss"]["default"])
         self.assertFalse(adv_items["mtr_show_hop_isp"]["default"])
-        self.assertTrue(adv_items["mtr_show_route_tag"]["default"])
+        self.assertFalse(adv_items["mtr_show_hop_asn"]["default"])
+        self.assertFalse(adv_items["mtr_show_route_tag"]["default"])
+        self.assertEqual(adv_items["multimtr_default_nodes"]["default"], 3)
+        self.assertEqual(
+            adv_items["cn_default_locations"]["default"],
+            ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+        )
         self.assertEqual(adv_items["command_cooldown_seconds"]["default"], 3)
 
     async def test_globalping_cn_422_fallback_and_geo_batch(self):
@@ -1683,7 +1732,11 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
             [{"magic": "HK", "limit": 2}, {"magic": "JP", "limit": 1}],
         )
         plain = ping_service.format_multiping_result(res, use_markdown=False, city_name_zh=True)
-        self.assertIn("中国香港 (电讯盈科)", plain)
+        self.assertIn("中国香港：平均 3.5 ms", plain)
+        plain_carrier = ping_service.format_multiping_result(
+            res, use_markdown=False, city_name_zh=True, show_carrier=True
+        )
+        self.assertIn("中国香港 (电讯盈科)", plain_carrier)
 
         # 2) GeoLookupService.lookup_batch uses ip-api batch endpoint, localizes cities & deduplicates municipalities
         batch_resp = _FakeHttpResponse(
@@ -1842,10 +1895,92 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
             res_mmtr = await svc_mmtr.execute_multimtr(req_mmtr)
         self.assertTrue(res_mmtr.ok)
         self.assertEqual(res_mmtr.nodes[0].route_summary, "电信 CN2 GIA")
-        md_mmtr = ping_service.format_multimtr_result(res_mmtr, use_markdown=True)
-        self.assertIn("**多节点 MTR 路由追踪结果**：`1.1.1.1`", md_mmtr)
+        md_mmtr_default = ping_service.format_multimtr_result(res_mmtr, use_markdown=True)
+        self.assertIn("**多节点 MTR 路由追踪结果**：`1.1.1.1`", md_mmtr_default)
+        self.assertNotIn("电信 CN2 GIA", md_mmtr_default)
+        self.assertNotIn("中国电信", md_mmtr_default)
+        self.assertIn("```text", md_mmtr_default)
+
+        md_mmtr = ping_service.format_multimtr_result(
+            res_mmtr, use_markdown=True, show_route_tag=True, show_carrier=True, show_hop_asn=True
+        )
         self.assertIn("电信 CN2 GIA", md_mmtr)
-        self.assertIn("```text", md_mmtr)
+        self.assertIn("中国·上海 (中国电信)", md_mmtr)
+        self.assertIn("AS4809", md_mmtr)
+
+        # 5) Domestic 3-ISP /cnping & /mtcping arbitrary port (22) & auto node count matching
+        self.assertEqual(
+            ping_service.parse_location_list("三网"),
+            ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+        )
+        req_mtcp22, err_mtcp22 = ping_service.parse_ping_args("mtcp github.com:22")
+        self.assertIsNone(err_mtcp22)
+        assert req_mtcp22 is not None
+        self.assertEqual(req_mtcp22.mode, "mtcping")
+        self.assertEqual(req_mtcp22.port, 22)
+
+        # Order-independent -p + -l / -N inference
+        req_order, err_order = ping_service.parse_ping_args("-p 443 -l CN,HK cloudflare.com")
+        self.assertIsNone(err_order)
+        assert req_order is not None
+        self.assertEqual(req_order.mode, "multiping")
+        self.assertEqual(req_order.port, 443)
+        self.assertEqual(req_order.locations, ["CN", "HK"])
+
+        # Pasting https://example.com into /mping stays ICMP (port=None), while /mtcping infers 443
+        req_mp_url, err_mp_url = ping_service.parse_ping_args("https://example.com/a", default_mode="multiping")
+        self.assertIsNone(err_mp_url)
+        assert req_mp_url is not None
+        self.assertIsNone(req_mp_url.port)
+
+        req_mtcp_url, err_mtcp_url = ping_service.parse_ping_args("https://example.com/a", default_mode="mtcping")
+        self.assertIsNone(err_mtcp_url)
+        assert req_mtcp_url is not None
+        self.assertEqual(req_mtcp_url.port, 443)
+
+        req_cn, err_cn = ping_service.parse_ping_args("cn baidu.com")
+        self.assertIsNone(err_cn)
+        assert req_cn is not None
+        self.assertEqual(req_cn.mode, "cnping")
+
+        # CN-only 422 on CN+ASxxxx degrades to generic CN (NOT foreign world)
+        cn_422 = _FakeHttpResponse(422, {"error": {"message": "No probes"}})
+        cn_ok_post = _FakeHttpResponse(202, {"id": "cn_fb"})
+        cn_ok_get = _FakeHttpResponse(
+            200,
+            {
+                "id": "cn_fb",
+                "status": "finished",
+                "results": [
+                    {
+                        "probe": {"country": "CN", "city": "Dongguan", "network": "Chinanet Backbone", "asn": 4134},
+                        "result": {
+                            "status": "finished",
+                            "resolvedAddress": "110.242.74.102",
+                            "stats": {"min": 30.0, "avg": 32.0, "max": 34.0, "total": 3, "rcv": 3, "loss": 0},
+                        },
+                    }
+                ],
+            },
+        )
+        sess_cn = _FakeSession([cn_422, cn_ok_post], [cn_ok_get])
+
+        async def _get_sess_cn():
+            return sess_cn
+
+        svc_cn = ping_service.PingService(_get_sess_cn)
+        with patch("asyncio.sleep", AsyncMock()):
+            res_cn = await svc_cn.execute_multiping(
+                req_cn,
+                default_nodes=0,
+                default_locations=ping_service.DEFAULT_CN_LOCATIONS,
+            )
+        self.assertTrue(res_cn.ok)
+        self.assertEqual(len(sess_cn.posted), 2)
+        # Auto node count = len(DEFAULT_CN_LOCATIONS) = 3
+        self.assertEqual(len(sess_cn.posted[0][1]["locations"]), 3)
+        # Degraded fallback keeps CN with limit 3 instead of world
+        self.assertEqual(sess_cn.posted[1][1]["locations"], [{"magic": "CN", "limit": 3}])
 
         # 4) Multi-node HTTP (/http)
         req_http, err_http = ping_service.parse_ping_args("http -l JP https://example.com/health")

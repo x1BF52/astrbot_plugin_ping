@@ -84,7 +84,11 @@ def normalize_target(raw: str) -> str:
     return _validate_host_token(raw_stripped)
 
 
-def extract_host_and_port(raw: str) -> tuple[str, int | None, str | None]:
+def extract_host_and_port(
+    raw: str,
+    *,
+    infer_scheme_port: bool = True,
+) -> tuple[str, int | None, str | None]:
     """Extract (host, port, error) from host, host:port, [ipv6]:port, or URL input."""
     raw_stripped = raw.strip().strip("\"'`<>")
     if not raw_stripped:
@@ -116,7 +120,7 @@ def extract_host_and_port(raw: str) -> tuple[str, int | None, str | None]:
                 if not (1 <= port_val <= 65535):
                     return "", None, f"端口号超出有效范围 (1 ~ 65535)：{port_val}"
                 extracted_port = port_val
-            else:
+            elif infer_scheme_port:
                 scheme = (parsed.scheme or "").lower()
                 if scheme == "https":
                     extracted_port = 443

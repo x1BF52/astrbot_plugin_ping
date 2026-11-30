@@ -68,6 +68,7 @@ from .mtr_probe import (
     run_mtr_probe,
 )
 from .multiping_service import (
+    DEFAULT_CN_LOCATIONS,
     DEFAULT_MULTIPING_LOCATIONS,
     MultiHttpNodeResult,
     MultiHttpResult,
@@ -96,10 +97,22 @@ from .security import (
 )
 from .tcp_probe import run_tcp_probe
 
-PingMode = Literal["ping", "mtr", "dns", "tcping", "multiping", "multimtr", "http"]
+PingMode = Literal[
+    "ping",
+    "mtr",
+    "dns",
+    "tcping",
+    "multiping",
+    "mtcping",
+    "cnping",
+    "multimtr",
+    "cnmtr",
+    "http",
+]
 
 __all__ = [
     "ALL_MULTI_DNS_PRESETS",
+    "DEFAULT_CN_LOCATIONS",
     "DEFAULT_MULTI_DNS_PRESETS",
     "DEFAULT_MULTIPING_LOCATIONS",
     "DNS_ALIASES",
@@ -206,8 +219,13 @@ _MODE_FLAGS: dict[str, PingMode] = {
     "--global": "multiping",
     "--api": "multiping",
     "-g": "multiping",
+    "--mtcp": "mtcping",
+    "--mtcping": "mtcping",
+    "--mtcpping": "mtcping",
+    "--cnping": "cnping",
     "--mmtr": "multimtr",
     "--multimtr": "multimtr",
+    "--cnmtr": "cnmtr",
     "--http": "http",
     "--https": "http",
 }
@@ -228,8 +246,14 @@ _MODE_SUBCOMMANDS: dict[str, PingMode] = {
     "global": "multiping",
     "globalping": "multiping",
     "api": "multiping",
+    "mtcp": "mtcping",
+    "mtcping": "mtcping",
+    "mtcpping": "mtcping",
+    "cn": "cnping",
+    "cnping": "cnping",
     "mmtr": "multimtr",
     "multimtr": "multimtr",
+    "cnmtr": "cnmtr",
     "http": "http",
     "https": "http",
     "curl": "http",
@@ -435,6 +459,7 @@ def parse_ping_args(
 
     mode: PingMode = default_mode
     mode_explicit = default_mode != "ping"
+    mode_inferred = False
     ip_version: IpVersionMode = "auto"
     count: int | None = None
     dns_tokens: list[str] = []
@@ -447,18 +472,23 @@ def parse_ping_args(
     positionals: list[str] = []
 
     def _set_mode(new_mode: PingMode) -> str | None:
-        nonlocal mode, mode_explicit
-        if mode_explicit and mode != new_mode:
+        nonlocal mode, mode_explicit, mode_inferred
+        if mode_explicit and not mode_inferred and mode != new_mode:
             return f"参数冲突：不能同时指定多种模式（{mode} 与 {new_mode}）。"
         mode = new_mode
         mode_explicit = True
+        mode_inferred = False
         return None
 
     def _infer_mode(new_mode: PingMode) -> None:
-        nonlocal mode, mode_explicit
+        nonlocal mode, mode_explicit, mode_inferred
         if not mode_explicit:
             mode = new_mode
             mode_explicit = True
+            mode_inferred = True
+        elif mode_inferred and mode == "tcping" and new_mode == "multiping":
+            # Allow -p 443 -l CN,HK regardless of flag order
+            mode = "multiping"
 
     def _add_dns(val: str) -> str | None:
         if not allow_custom_dns:
@@ -685,13 +715,20 @@ def parse_ping_args(
             return None, "参数冲突：请勿重复指定多个 DNS 服务器。"
         if dns_tokens and ("," in dns_tokens[0] or "，" in dns_tokens[0]):
             return None, "参数冲突：仅 DNS 模式支持同时指定多个 DNS（请使用 dns 子命令或 /dns）。"
-    if port is not None and mode not in {"tcping", "multiping", "multimtr"}:
-        return None, f"参数冲突：端口参数 (-p) 仅适用于 TCPing / 多节点 TCPing / 多节点 MTR 模式（当前模式：{mode}）。"
+    if port is not None and mode not in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
+        return None, f"参数冲突：端口参数 (-p) 仅适用于 TCPing / 多节点 Ping / 多节点 MTR 模式（当前模式：{mode}）。"
     if max_hops is not None and mode != "mtr":
         return None, f"参数冲突：最大跳数参数 (--hops) 仅适用于 MTR 模式（当前模式：{mode}）。"
     if dns_record_type and mode != "dns":
         return None, f"参数冲突：记录类型参数 (-t) 仅适用于仅 DNS 模式（当前模式：{mode}）。"
-    if (locations or node_count is not None or api_provider) and mode not in {"multiping", "multimtr", "http"}:
+    if (locations or node_count is not None or api_provider) and mode not in {
+        "multiping",
+        "mtcping",
+        "cnping",
+        "multimtr",
+        "cnmtr",
+        "http",
+    }:
         return None, f"参数冲突：多节点参数 (-l / --nodes / --provider) 仅适用于多节点模式（当前模式：{mode}）。"
 
     if not positionals:
@@ -701,13 +738,16 @@ def parse_ping_args(
             "dns": f"{cmd} dns example.com" if default_mode == "ping" else f"{cmd} example.com",
             "tcping": f"{cmd} tcp example.com 443" if default_mode == "ping" else f"{cmd} example.com 443",
             "multiping": f"{cmd} multi example.com" if default_mode == "ping" else f"{cmd} example.com",
+            "mtcping": f"{cmd} mtcp example.com 443" if default_mode == "ping" else f"{cmd} example.com 443",
+            "cnping": f"{cmd} cn example.com" if default_mode == "ping" else f"{cmd} example.com",
             "multimtr": f"{cmd} mmtr example.com" if default_mode == "ping" else f"{cmd} example.com",
+            "cnmtr": f"{cmd} cnmtr example.com" if default_mode == "ping" else f"{cmd} example.com",
             "http": f"{cmd} http https://example.com" if default_mode == "ping" else f"{cmd} https://example.com",
         }
         return None, f"请提供目标域名或 IP 地址，例如：{example_map[mode]}"
 
     raw_target = ""
-    if mode in {"tcping", "multiping", "multimtr"}:
+    if mode in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
         if len(positionals) == 1:
             raw_target = positionals[0]
         elif len(positionals) == 2:
@@ -765,8 +805,13 @@ def parse_ping_args(
             return None, f"参数过多：{' '.join(positionals)}。请一次仅指定一个目标。"
 
     http_url = ""
-    if mode in {"tcping", "multiping", "multimtr"}:
-        host, embedded_port, port_err = extract_host_and_port(raw_target)
+    if mode in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
+        # Only infer default HTTP/HTTPS ports from scheme for explicit TCPing modes;
+        # pasting https://example.com into /mping or /cnping should still run ICMP ping unless :port is explicit.
+        host, embedded_port, port_err = extract_host_and_port(
+            raw_target,
+            infer_scheme_port=mode in {"tcping", "mtcping"},
+        )
         if port_err:
             return None, port_err
         if not host:
@@ -802,8 +847,10 @@ def parse_ping_args(
             resolved_count = 1
         elif mode == "mtr":
             resolved_count = max(1, min(mtr_default_count, max_count))
-        elif mode in {"multiping", "multimtr"}:
-            resolved_count = min(4 if mode == "multiping" else 3, max_count)
+        elif mode in {"multiping", "mtcping", "cnping"}:
+            resolved_count = min(4, max_count)
+        elif mode in {"multimtr", "cnmtr"}:
+            resolved_count = min(3, max_count)
         else:
             resolved_count = safe_default
     else:
@@ -1511,14 +1558,35 @@ class PingService:
                 )
         return "", "", ""
 
+    @staticmethod
+    def _resolve_multi_node_count(
+        request: PingRequest,
+        *,
+        default_nodes: int,
+        max_nodes: int,
+        locs: list[str],
+        fallback_nodes: int = 6,
+    ) -> int:
+        """Compute node count so explicit --nodes, explicit -l, or auto (0) always match expectations."""
+        if request.node_count is not None:
+            raw = request.node_count
+        elif request.locations:
+            raw = len(locs) or fallback_nodes
+        elif default_nodes <= 0:
+            raw = len(locs) or fallback_nodes
+        else:
+            raw = default_nodes
+        return max(1, min(raw, max_nodes))
+
     async def execute_multiping(
         self,
         request: PingRequest,
         *,
         multiping_provider: MultiPingProviderMode = "auto",
-        default_nodes: int = 6,
+        default_nodes: int = 0,
         max_nodes: int = 12,
         default_locations: list[str] | tuple[str, ...] = DEFAULT_MULTIPING_LOCATIONS,
+        default_tcp_port: int | None = None,
         multiping_timeout: int = 20,
         block_local_ip: bool = True,
         extra_blocked_cidrs: list[str] | None = None,
@@ -1528,6 +1596,10 @@ class PingService:
     ) -> MultiPingResult:
         """Validate target locally, then run distributed Ping or TCPing via public multi-node APIs."""
         host = request.host
+        effective_port = request.port
+        if request.mode == "mtcping" and effective_port is None:
+            effective_port = max(1, min(int(default_tcp_port or 80), 65535))
+
         status_err, block_reason, err_msg = self._guard_remote_target(
             request,
             block_local_ip=block_local_ip,
@@ -1539,18 +1611,27 @@ class PingService:
                 ok=False,
                 status=status_err,
                 target=host,
-                port=request.port,
+                port=effective_port,
                 block_reason=block_reason,
                 error_message=err_msg,
             )
 
-        provider: MultiPingProviderMode = (
-            request.api_provider  # type: ignore[assignment]
-            if request.api_provider in {"auto", "globalping", "check-host"}
-            else multiping_provider
-        )
-        node_limit = max(1, min(request.node_count or default_nodes, max_nodes))
+        if request.api_provider in {"auto", "globalping", "check-host"}:
+            provider: MultiPingProviderMode = request.api_provider  # type: ignore[assignment]
+        elif request.mode == "cnping":
+            # Check-Host has no mainland China probes; default CN mode to Globalping unless overridden
+            provider = "globalping"
+        else:
+            provider = multiping_provider
+
         locs = list(request.locations) if request.locations else list(default_locations or [])
+        node_limit = self._resolve_multi_node_count(
+            request,
+            default_nodes=default_nodes,
+            max_nodes=max_nodes,
+            locs=locs,
+            fallback_nodes=6,
+        )
 
         return await self._multiping.execute(
             host,
@@ -1559,7 +1640,7 @@ class PingService:
             packets=min(request.count, 5),
             node_count=node_limit,
             locations=locs,
-            port=request.port,
+            port=effective_port,
             timeout_seconds=multiping_timeout,
             proxy=geo_proxy,
             globalping_token=globalping_token,
@@ -1601,8 +1682,14 @@ class PingService:
                 error_message=err_msg,
             )
 
-        node_limit = max(1, min(request.node_count or default_nodes, max_nodes))
         locs = list(request.locations) if request.locations else list(default_locations or [])
+        node_limit = self._resolve_multi_node_count(
+            request,
+            default_nodes=default_nodes,
+            max_nodes=max_nodes,
+            locs=locs,
+            fallback_nodes=3,
+        )
 
         res = await self._multiping.execute_mtr(
             host,
@@ -1618,30 +1705,42 @@ class PingService:
 
         if show_ip_location and res.nodes:
             unique_hop_ips: list[str] = []
+            local_hop_ips: set[str] = set()
             for node in res.nodes:
                 for hop in node.hops:
-                    if hop.ip and is_public_routable_ip(hop.ip) and hop.ip not in unique_hop_ips:
-                        unique_hop_ips.append(hop.ip)
+                    if not hop.ip:
+                        continue
+                    if is_public_routable_ip(hop.ip):
+                        if hop.ip not in unique_hop_ips:
+                            unique_hop_ips.append(hop.ip)
+                    else:
+                        local_hop_ips.add(hop.ip)
+
+            hop_geo_map: dict[str, IpGeoInfo] = {
+                ip: IpGeoInfo(location="内网", provider="local") for ip in local_hop_ips
+            }
             if unique_hop_ips:
-                hop_geo_map = await self.lookup_ip_locations(
+                fetched = await self.lookup_ip_locations(
                     unique_hop_ips[:60],
                     provider=ip_geo_provider,
                     timeout_seconds=ip_geo_timeout,
                     proxy=geo_proxy,
                     city_name_zh=city_name_zh,
                 )
-                for node in res.nodes:
-                    for hop in node.hops:
-                        if hop.ip in hop_geo_map:
-                            hop.geo = hop_geo_map[hop.ip]
-                            if not hop.asn:
-                                hop.asn = normalize_asn(hop.geo.asn)
-                            hop.route_tag = classify_hop_route(
-                                hop.ip,
-                                hop.asn,
-                                hop.geo.isp,
-                            )
-                    node.route_summary = summarize_route_path([h.route_tag for h in node.hops])
+                hop_geo_map.update(fetched)
+
+            for node in res.nodes:
+                for hop in node.hops:
+                    if hop.ip in hop_geo_map:
+                        hop.geo = hop_geo_map[hop.ip]
+                        if not hop.asn:
+                            hop.asn = normalize_asn(hop.geo.asn)
+                        hop.route_tag = classify_hop_route(
+                            hop.ip,
+                            hop.asn,
+                            hop.geo.isp,
+                        )
+                node.route_summary = summarize_route_path([h.route_tag for h in node.hops])
 
         return res
 
@@ -1650,7 +1749,7 @@ class PingService:
         request: PingRequest,
         *,
         multiping_provider: MultiPingProviderMode = "auto",
-        default_nodes: int = 6,
+        default_nodes: int = 0,
         max_nodes: int = 12,
         default_locations: list[str] | tuple[str, ...] = DEFAULT_MULTIPING_LOCATIONS,
         multiping_timeout: int = 20,
@@ -1683,8 +1782,14 @@ class PingService:
             if request.api_provider in {"auto", "globalping", "check-host"}
             else multiping_provider
         )
-        node_limit = max(1, min(request.node_count or default_nodes, max_nodes))
         locs = list(request.locations) if request.locations else list(default_locations or [])
+        node_limit = self._resolve_multi_node_count(
+            request,
+            default_nodes=default_nodes,
+            max_nodes=max_nodes,
+            locs=locs,
+            fallback_nodes=6,
+        )
 
         return await self._multiping.execute_http(
             url_str,

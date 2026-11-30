@@ -12,6 +12,7 @@ from typing import Any
 import aiohttp
 
 from .localization import localize_city, localize_country, localize_region
+from .route_classifier import normalize_asn
 from .security import is_public_routable_ip
 
 _GEO_CACHE_TTL_SECONDS = 600.0
@@ -27,21 +28,29 @@ class IpGeoInfo:
     asn: str = ""
     provider: str = ""
 
-    def format_summary(self, *, use_markdown: bool = False, show_isp: bool = False) -> str:
-        """Render a concise single-line geolocation description (ISP/ASN optional)."""
+    def format_summary(
+        self,
+        *,
+        use_markdown: bool = False,
+        show_isp: bool = True,
+        show_asn: bool | None = None,
+    ) -> str:
+        """Render a concise single-line geolocation description (ISP and ASN independently optional)."""
+        include_asn = show_isp if show_asn is None else show_asn
         parts: list[str] = []
         if self.location:
             parts.append(self.location)
-        if show_isp:
-            net_parts: list[str] = []
-            if self.isp:
-                net_parts.append(self.isp)
-            if self.asn and self.asn not in self.isp:
-                net_parts.append(f"`{self.asn}`" if use_markdown else self.asn)
-            if net_parts:
-                parts.append(
-                    f"{net_parts[0]} ({net_parts[1]})" if len(net_parts) == 2 else net_parts[0]
-                )
+        net_parts: list[str] = []
+        if show_isp and self.isp:
+            net_parts.append(self.isp)
+        if include_asn and self.asn:
+            asn_text = self.asn if show_isp else (normalize_asn(self.asn) or self.asn)
+            if asn_text and (not show_isp or asn_text not in self.isp):
+                net_parts.append(f"`{asn_text}`" if use_markdown else asn_text)
+        if net_parts:
+            parts.append(
+                f"{net_parts[0]} ({net_parts[1]})" if len(net_parts) == 2 else net_parts[0]
+            )
         sep = " · " if use_markdown else " | "
         return sep.join(parts) if parts else "未知"
 

@@ -39,7 +39,24 @@
     "default": [
       "/mping"
     ],
-    "hint": "公共 API 全球多节点 Ping / TCPing 独立快捷触发词（默认 /mping）；清空列表则禁用独立快捷指令，但仍可通过 /ping multi 使用。"
+    "hint": "公共 API 全球多节点 Ping（也可加 -p <端口> 做多节点 TCPing）独立快捷触发词（默认 /mping）；清空列表则禁用独立快捷指令，但仍可通过 /ping multi 使用。"
+  },
+  "mtcping_commands": {
+    "description": "多节点 TCPing 快捷指令",
+    "type": "list",
+    "default": [
+      "/mtcping",
+      "/mtcpping"
+    ],
+    "hint": "公共 API 全球多节点 TCP 端口握手测速快捷触发词（默认 /mtcping、/mtcpping，支持任意端口 1~65535，并非仅限 HTTP）；清空列表则禁用独立快捷指令，仍可通过 /ping mtcp 或 /mping -p <端口> 使用。"
+  },
+  "cnping_commands": {
+    "description": "国内三网多节点 Ping 快捷指令",
+    "type": "list",
+    "default": [
+      "/cnping"
+    ],
+    "hint": "一键调用国内电信/联通/移动三网探针执行国内 Ping（加 -p <端口> 可测国内 TCPing）；清空列表则禁用独立快捷指令，仍可通过 /ping cn 或 /mping -l 三网 使用。"
   },
   "mmtr_commands": {
     "description": "多节点远程 MTR 快捷指令",
@@ -49,13 +66,21 @@
     ],
     "hint": "Globalping 全球多节点远程 MTR 路由追踪快捷触发词（默认 /mmtr）；清空列表则禁用独立快捷指令，但仍可通过 /ping mmtr 使用。"
   },
+  "cnmtr_commands": {
+    "description": "国内三网远程 MTR 快捷指令",
+    "type": "list",
+    "default": [
+      "/cnmtr"
+    ],
+    "hint": "一键调用国内电信/联通/移动三网探针执行国内远程 MTR（加 -p <端口> 可测 TCP MTR）；清空列表则禁用独立快捷指令，仍可通过 /ping cnmtr 或 /mmtr -l 三网 使用。"
+  },
   "http_commands": {
     "description": "多节点 HTTP 测速快捷指令",
     "type": "list",
     "default": [
       "/http"
     ],
-    "hint": "公共 API 全球多节点 HTTP/HTTPS 测速快捷触发词（默认 /http）；清空列表则禁用独立快捷指令，但仍可通过 /ping http 使用。"
+    "hint": "公共 API 全球多节点 HTTP/HTTPS 状态码与分段耗时测速快捷触发词（默认 /http）；清空列表则禁用独立快捷指令，但仍可通过 /ping http 使用。"
   },
   "dns_preset": {
     "description": "默认 DNS 解析服务器",
@@ -115,7 +140,7 @@
     "hint": "支持 IPv4/IPv6（如 223.5.5.5、192.168.1.2:5353、[2400:3200::1]:53）、tcp://8.8.8.8:53 或 DoH 地址（https://dns.alidns.com/dns-query）。后台配置的自建内网 DNS 不受本地 IP 拦截限制。"
   },
   "multiping_provider": {
-    "description": "多节点 Ping 公共 API 数据源",
+    "description": "多节点探测公共 API 数据源",
     "type": "string",
     "default": "auto",
     "options": [
@@ -125,29 +150,29 @@
     ],
     "labels": [
       "自动容错（优先 Globalping，限流或失败时自动回退 Check-Host）",
-      "Globalping API v1（免费免密钥，支持指定地区与 IPv4/IPv6）",
-      "Check-Host.net JSON API（免费免密钥，附带在线报告链接）"
+      "Globalping API v1（免费免密钥，支持指定地区、国内三网、TCP Ping 与 IPv4/IPv6）",
+      "Check-Host.net JSON API（免费免密钥，支持 Ping / TCP / HTTP，附带在线报告链接）"
     ],
     "subtitles": [
       "兼顾自定义地区与高可用性，推荐默认开启",
       "由 jsDelivr 提供的全球开放探测网络，未认证每小时 250 次",
-      "覆盖欧亚美多地节点，无需密钥直接调用"
+      "覆盖欧亚美多地节点，无需密钥直接调用（不含中国大陆节点）"
     ],
-    "hint": "仅在使用多节点 Ping（/mping 或 /ping multi）时生效；若国内网络直连不稳定，可在高级设置中配置外部 HTTP 代理。"
+    "hint": "作用于 /mping、/mtcping、/http（/mmtr、/cnping、/cnmtr 依赖 Globalping 指定地区/三网能力）；若国内网络直连不稳定，可在高级设置中配置外部 HTTP 代理。"
   },
   "multiping_default_nodes": {
-    "description": "多节点 Ping 默认节点数量",
+    "description": "多节点 Ping / TCPing / HTTP 默认节点数（0 = 自动按地区数）",
     "type": "int",
-    "default": 6,
+    "default": 0,
     "slider": {
-      "min": 1,
+      "min": 0,
       "max": 12,
       "step": 1
     },
-    "hint": "未通过 --nodes 指定时，默认向公共 API 请求的全球探测节点数量。"
+    "hint": "作用于 /mping、/mtcping、/http（未传 --nodes 与 -l 时）。设为 0 表示自动等于下方「多节点默认地区列表」填入的数量（列表为空时默认 6）；/mmtr 请在高级设置中单独配置「多节点 MTR 默认节点数」；/cnping 与 /cnmtr 自动跟随国内默认节点列表数量。"
   },
   "multiping_default_locations": {
-    "description": "多节点 Ping 默认地区列表（Globalping）",
+    "description": "多节点默认地区列表（/mping、/mtcping、/mmtr、/http 共用）",
     "type": "list",
     "default": [
       "CN",
@@ -157,7 +182,7 @@
       "US",
       "DE"
     ],
-    "hint": "Globalping 默认优先抽取的地区/国家代码（如 CN、HK、JP、SG、US、DE、asia、europe）；留空则由 Globalping 在全球随机均衡挑选节点。"
+    "hint": "Globalping 默认抽取的地区/国家代码（支持 CN、HK、JP、SG、US、DE、三网、电信、联通、移动等）；留空则由 Globalping 在全球随机均衡挑选节点。/cnping 与 /cnmtr 使用高级设置中的「国内多节点默认列表」。"
   },
   "output_markdown": {
     "description": "使用 Markdown 格式输出",
@@ -172,10 +197,22 @@
     "hint": "开启后在探测的同时异步查询目标解析 IP 与 MTR 每跳 IP 的归属地信息；关闭后不发起外部 IP 归属地请求。"
   },
   "show_ip_isp": {
-    "description": "Ping 显示运营商名称与 ASN",
+    "description": "Ping / TCPing / DNS 显示运营商名称与 ASN",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启。仅控制本地 Ping、TCPing 与 DNS 目标 IP 位置是否附带运营商（ISP）与 ASN；MTR 与多节点探测由各自的独立开关控制。"
+  },
+  "multiping_show_carrier": {
+    "description": "多节点探测显示节点运营商名称",
     "type": "bool",
     "default": false,
-    "hint": "默认关闭（仅显示 IP 地理位置）；开启后在 Ping / TCPing / DNS / MTR 目标归属地中额外显示运营商（ISP）与 ASN 信息。"
+    "hint": "默认关闭（多节点探测仅显示地理位置）。开启后在 /mping、/mtcping、/cnping、/mmtr、/cnmtr、/http 节点标签后附带运营商/机房名称。"
+  },
+  "multiping_show_asn": {
+    "description": "多节点探测显示节点 ASN 编号",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭（多节点探测仅显示地理位置）。开启后在 /mping、/mtcping、/cnping、/mmtr、/cnmtr、/http 节点标签后附带 ASN 编号。"
   },
   "city_name_zh": {
     "description": "城市名称显示为中文",
@@ -343,13 +380,19 @@
         "description": "MTR 显示每跳机房/运营商名称",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭（每一跳仅显示地理位置）；开启后在每跳地理位置后额外附带机房/运营商名称与 ASN。"
+        "hint": "默认关闭（MTR 默认仅显示地理位置）。开启后在 MTR / 多节点 MTR 中额外显示机房/运营商名称（不含 ASN）。"
+      },
+      "mtr_show_hop_asn": {
+        "description": "MTR 显示每跳 ASN 编号",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭（MTR 默认仅显示地理位置）。开启后在 MTR / 多节点 MTR 表格中独立增加 ASN 列并在目标位置附带 ASN。"
       },
       "mtr_show_route_tag": {
-        "description": "MTR 识别三网骨干线路特征",
+        "description": "MTR 识别并显示三网骨干线路特征",
         "type": "bool",
-        "default": true,
-        "hint": "开启后自动依据 IP 段与 ASN 识别电信 CN2/163、联通 9929/169、移动 CMIN2/CMI 等骨干线路特征并在顶部汇总展示。"
+        "default": false,
+        "hint": "默认关闭（MTR 默认仅显示地理位置）。开启后依据 IP 段与 ASN 识别电信 CN2/163、联通 9929/169、移动 CMIN2/CMI 等线路特征并在顶部汇总。"
       },
       "command_cooldown_seconds": {
         "description": "单用户指令冷却时间（秒）",
@@ -402,8 +445,29 @@
         },
         "hint": "限制用户在单次仅 DNS 指令中通过 -d / @DNS 指定的最大 DNS 服务器数量。"
       },
+      "multimtr_default_nodes": {
+        "description": "多节点 MTR（/mmtr）默认节点数（0 = 自动按地区数）",
+        "type": "int",
+        "default": 3,
+        "slider": {
+          "min": 0,
+          "max": 6,
+          "step": 1
+        },
+        "hint": "仅作用于 /mmtr（未传 --nodes 与 -l 时）。设为 0 表示自动等于「多节点默认地区列表」长度（最多 6）；因多节点 MTR 文本较长，建议 2~4。"
+      },
+      "cn_default_locations": {
+        "description": "国内多节点（/cnping、/cnmtr）默认节点列表",
+        "type": "list",
+        "default": [
+          "CN+AS4134",
+          "CN+AS4837",
+          "CN+AS9808"
+        ],
+        "hint": "仅作用于 /cnping 与 /cnmtr，节点数默认自动等于此列表长度（默认国内电信/联通/移动三网探针）；某运营商暂无探针时自动降级为国内随机探针(CN)。"
+      },
       "multiping_max_nodes": {
-        "description": "多节点 Ping 单次允许的最大节点数",
+        "description": "多节点探测单次允许的最大节点数",
         "type": "int",
         "default": 12,
         "slider": {
@@ -411,10 +475,10 @@
           "max": 20,
           "step": 1
         },
-        "hint": "限制用户通过 --nodes / -N 指定的最大远程节点数量。"
+        "hint": "限制用户通过 --nodes / -N 在 /mping、/mtcping、/cnping、/http 中指定的最大远程节点数量（/mmtr 与 /cnmtr 上限取此值与 6 的较小值）。"
       },
       "multiping_timeout": {
-        "description": "多节点 Ping 公共 API 总超时时间（秒）",
+        "description": "多节点公共 API 总超时时间（秒）",
         "type": "int",
         "default": 20,
         "slider": {
@@ -422,7 +486,7 @@
           "max": 45,
           "step": 1
         },
-        "hint": "创建并轮询公共多节点 Ping API 任务的最长等待时间（秒）。"
+        "hint": "作用于 /mping、/mtcping、/cnping、/mmtr、/cnmtr、/http，控制创建并轮询公共多节点 API 任务的最长等待时间（秒）。"
       },
       "globalping_token": {
         "description": "Globalping API 可选访问令牌（Token）",

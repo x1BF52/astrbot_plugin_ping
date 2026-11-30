@@ -29,6 +29,39 @@ _USER_AGENT = "astrbot-plugin-ping/1.5 (+https://github.com/x1BF52/astrbot_plugi
 _COUNTRY_ZH = COUNTRY_ZH
 
 DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("CN", "HK", "JP", "SG", "US", "DE")
+DEFAULT_CN_LOCATIONS: tuple[str, ...] = ("CN+AS4134", "CN+AS4837", "CN+AS9808")
+
+_LOCATION_PRESETS: dict[str, tuple[str, ...]] = {
+    "三网": DEFAULT_CN_LOCATIONS,
+    "cn3": DEFAULT_CN_LOCATIONS,
+    "china3": DEFAULT_CN_LOCATIONS,
+    "国内三网": DEFAULT_CN_LOCATIONS,
+    "国内": ("CN",),
+    "中国": ("CN",),
+    "中国大陆": ("CN",),
+    "电信": ("CN+AS4134",),
+    "中国电信": ("CN+AS4134",),
+    "联通": ("CN+AS4837",),
+    "中国联通": ("CN+AS4837",),
+    "移动": ("CN+AS9808",),
+    "中国移动": ("CN+AS9808",),
+    "香港": ("HK",),
+    "中国香港": ("HK",),
+    "台湾": ("TW",),
+    "中国台湾": ("TW",),
+    "澳门": ("MO",),
+    "日本": ("JP",),
+    "新加坡": ("SG",),
+    "韩国": ("KR",),
+    "美国": ("US",),
+    "德国": ("DE",),
+    "英国": ("GB",),
+    "法国": ("FR",),
+    "荷兰": ("NL",),
+    "俄罗斯": ("RU",),
+    "澳大利亚": ("AU",),
+    "加拿大": ("CA",),
+}
 
 _CN_LOCATION_TOKENS = frozenset(
     {
@@ -172,7 +205,7 @@ class MultiHttpResult:
 
 
 def parse_location_list(raw: Any) -> list[str]:
-    """Split a comma/newline-separated location specification into unique tokens."""
+    """Split a comma/newline-separated location specification into unique tokens (expanding CN/Chinese aliases)."""
     items: list[str] = []
     if isinstance(raw, list | tuple | set):
         sources = [str(x) for x in raw]
@@ -182,9 +215,23 @@ def parse_location_list(raw: Any) -> list[str]:
         return []
     for src in sources:
         tok = src.strip()
-        if tok and tok not in items:
-            items.append(tok)
+        if not tok:
+            continue
+        expanded = _LOCATION_PRESETS.get(tok.lower(), (tok,))
+        for target_loc in expanded:
+            if target_loc and target_loc not in items:
+                items.append(target_loc)
     return items
+
+
+def _is_cn_location(loc: str) -> bool:
+    low = loc.strip().lower()
+    return low in _CN_LOCATION_TOKENS or low.startswith("cn+") or low.startswith("china+")
+
+
+def _is_cn_isp_location(loc: str) -> bool:
+    low = loc.strip().lower()
+    return low.startswith("cn+") or low.startswith("china+")
 
 
 def _format_node_location(country: str, city: str, *, city_name_zh: bool = True) -> str:
@@ -800,17 +847,27 @@ class MultiPingService:
         deadline = time.monotonic() + float(timeout_seconds)
         measurement_id = ""
         used_locs = list(locations)
+        all_cn_only = bool(used_locs) and all(_is_cn_location(loc) for loc in used_locs)
 
         payloads_to_try: list[tuple[list[str], dict[str, Any]]] = [
             (used_locs, _make_payload(used_locs))
         ]
         if used_locs:
-            non_cn_locs = [
-                loc for loc in used_locs if loc.strip().lower() not in _CN_LOCATION_TOKENS
-            ]
-            if non_cn_locs and len(non_cn_locs) < len(used_locs):
-                payloads_to_try.append((non_cn_locs, _make_payload(non_cn_locs)))
-            payloads_to_try.append(([], _make_payload([])))
+            # If fine-grained CN+ASxxxx probes were requested, first degrade them to generic CN
+            if any(_is_cn_isp_location(loc) for loc in used_locs):
+                degraded_cn: list[str] = []
+                for loc in used_locs:
+                    mapped = "CN" if _is_cn_isp_location(loc) else loc
+                    if mapped not in degraded_cn:
+                        degraded_cn.append(mapped)
+                if degraded_cn != used_locs:
+                    payloads_to_try.append((degraded_cn, _make_payload(degraded_cn)))
+
+            if not all_cn_only:
+                non_cn_locs = [loc for loc in used_locs if not _is_cn_location(loc)]
+                if non_cn_locs and len(non_cn_locs) < len(used_locs):
+                    payloads_to_try.append((non_cn_locs, _make_payload(non_cn_locs)))
+                payloads_to_try.append(([], _make_payload([])))
 
         last_err = ""
         for idx, (candidate_locs, payload) in enumerate(payloads_to_try):
@@ -842,6 +899,9 @@ class MultiPingService:
                     if resp.status == 422 and idx + 1 < len(payloads_to_try):
                         last_err = err_msg or "指定地区暂无在线节点"
                         continue
+                    if resp.status == 422 and all_cn_only:
+                        last_err = "当前 Globalping 国内暂无在线探针，请稍后重试。"
+                        break
                     last_err = err_msg or f"Globalping 返回 HTTP {resp.status}"
                     break
             except Exception as exc:
@@ -980,7 +1040,7 @@ class MultiPingService:
             chain = ("globalping", "check-host")
 
         safe_packets = max(1, min(int(packets), 5))
-        safe_nodes = max(1, min(int(node_count), 12))
+        safe_nodes = max(1, min(int(node_count), 20))
         safe_timeout = max(5, min(int(timeout_seconds), 45))
         req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
 
@@ -1117,7 +1177,7 @@ class MultiPingService:
     ) -> MultiMtrResult:
         """Execute distributed MTR via Globalping API v1."""
         safe_packets = max(1, min(int(packets), 5))
-        safe_nodes = max(1, min(int(node_count), 6))
+        safe_nodes = max(1, min(int(node_count), 20))
         safe_timeout = max(5, min(int(timeout_seconds), 45))
         req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
 
@@ -1198,8 +1258,7 @@ class MultiPingService:
             scheme = "HTTPS"
         port = parsed.port or (443 if scheme == "HTTPS" else 80)
         path = parsed.path or "/"
-        if parsed.query:
-            path = f"{path}?{parsed.query}"
+        query = parsed.query or ""
 
         prov = (provider or "auto").strip().lower()
         chain: tuple[str, ...]
@@ -1210,21 +1269,24 @@ class MultiPingService:
         else:
             chain = ("globalping", "check-host")
 
-        safe_nodes = max(1, min(int(node_count), 12))
+        safe_nodes = max(1, min(int(node_count), 20))
         safe_timeout = max(5, min(int(timeout_seconds), 45))
         req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
 
         errors: list[str] = []
         for name in chain:
             if name == "globalping":
+                req_obj: dict[str, Any] = {
+                    "method": "GET",
+                    "path": path,
+                    "host": host,
+                }
+                if query:
+                    req_obj["query"] = query
                 meas_opts: dict[str, Any] = {
                     "protocol": scheme,
                     "port": port,
-                    "request": {
-                        "method": "GET",
-                        "path": path,
-                        "host": host,
-                    },
+                    "request": req_obj,
                 }
                 if ip_version == "v4":
                     meas_opts["ipVersion"] = 4

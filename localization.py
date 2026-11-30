@@ -306,6 +306,7 @@ CITY_ZH: dict[str, str] = {
     "shantou": "汕头",
     "zhanjiang": "湛江",
     "jiangmen": "江门",
+    "taishan": "台山",
     "zhaoqing": "肇庆",
     "qingyuan": "清远",
     "putian": "莆田",
