@@ -4,7 +4,7 @@ short_desc: 纯 Python ICMP Ping、TCPing、MTR 路由追踪、多 DNS 仅解析
 desc: |
   面向 AstrBot 的全能网络诊断插件，默认使用 `/ping`（并附带 `/mtr`、`/dns`、`/tcping`、`/mping`、`/mtcping`、`/cnping`、`/mmtr`、`/cnmtr`、`/http` 快捷指令，均可在配置页自由修改或禁用）。
   内置纯 Python ICMP/ICMPv6 Ping、纯 Python TCPing、纯 Python 流水线 MTR（自动回退系统 mtr/tracert/traceroute，支持每跳地理位置、列对齐与可选三网线路识别）以及纯 Python UDP/TCP/DoH 多节点多次 DNS 解析引擎；支持调用 Globalping / Check-Host 免费免密钥公共 API 执行国内三网与全球多节点 Ping、任意端口 TCPing、远程 MTR 与 HTTP 测速；内置本地/内网 IP 安全拦截、分级限流冷却与 Markdown 输出开关。
-version: 1.4.0
+version: 1.4.1
 author: x1BF52
 repo: https://github.com/x1BF52/astrbot_plugin_ping
 social_link: https://github.com/x1BF52

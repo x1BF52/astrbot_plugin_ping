@@ -1019,6 +1019,18 @@ class TestMockAstrBotPluginIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(out_help), 1)
         self.assertIn("网络诊断", out_help[0].text)
 
+        # Legacy 1.4.0 saved cn_default_locations should auto-migrate to ['cn9']
+        plugin_legacy = self.main_mod.PingPlugin(
+            self.FakeContext(),
+            config={
+                "advanced": {
+                    "cn_default_locations": ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+                }
+            },
+        )
+        self.assertEqual(plugin_legacy._read_runtime_options().cn_default_locations, ["cn9"])
+        await plugin_legacy.terminate()
+
         await plugin.terminate()
 
 

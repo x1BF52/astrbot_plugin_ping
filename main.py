@@ -299,7 +299,17 @@ class PingPlugin(Star):
         if "multiping_default_locations" not in self.config:
             mp_locs = list(DEFAULT_MULTIPING_LOCATIONS)
         cn_locs = parse_location_list(adv.get("cn_default_locations"))
-        if "cn_default_locations" not in adv or not cn_locs:
+        legacy_cn_defaults = (
+            ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+            [
+                "Beijing+eyeball-network",
+                "Shanghai+eyeball-network",
+                "Nanjing+eyeball-network",
+                "Guangzhou+eyeball-network",
+                "Dongguan+eyeball-network",
+            ],
+        )
+        if "cn_default_locations" not in adv or not cn_locs or cn_locs in legacy_cn_defaults:
             cn_locs = list(DEFAULT_CN_LOCATIONS)
         mp_timeout = self._clamp_int(adv.get("multiping_timeout", 20), 20, min_val=5, max_val=45)
 
