@@ -28,23 +28,44 @@ _USER_AGENT = "astrbot-plugin-ping/1.5 (+https://github.com/x1BF52/astrbot_plugi
 
 _COUNTRY_ZH = COUNTRY_ZH
 
-DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("CN", "HK", "JP", "SG", "US", "DE")
-DEFAULT_CN_LOCATIONS: tuple[str, ...] = ("CN+AS4134", "CN+AS4837", "CN+AS9808")
+DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("CN+eyeball-network", "HK", "JP", "SG", "US", "DE")
+DEFAULT_CN_THREE_ISP: tuple[str, ...] = (
+    "CN+eyeball-network+AS4134",
+    "CN+eyeball-network+AS4837",
+    "CN+eyeball-network+AS9808",
+)
+DEFAULT_CN_LOCATIONS: tuple[str, ...] = (
+    "Beijing+eyeball-network",
+    "Shanghai+eyeball-network",
+    "Nanjing+eyeball-network",
+    "Guangzhou+eyeball-network",
+    "Dongguan+eyeball-network",
+)
 
 _LOCATION_PRESETS: dict[str, tuple[str, ...]] = {
-    "三网": DEFAULT_CN_LOCATIONS,
-    "cn3": DEFAULT_CN_LOCATIONS,
-    "china3": DEFAULT_CN_LOCATIONS,
-    "国内三网": DEFAULT_CN_LOCATIONS,
-    "国内": ("CN",),
-    "中国": ("CN",),
-    "中国大陆": ("CN",),
-    "电信": ("CN+AS4134",),
-    "中国电信": ("CN+AS4134",),
-    "联通": ("CN+AS4837",),
-    "中国联通": ("CN+AS4837",),
-    "移动": ("CN+AS9808",),
-    "中国移动": ("CN+AS9808",),
+    "三网": DEFAULT_CN_THREE_ISP,
+    "cn3": DEFAULT_CN_THREE_ISP,
+    "china3": DEFAULT_CN_THREE_ISP,
+    "国内三网": DEFAULT_CN_THREE_ISP,
+    "北上广": DEFAULT_CN_LOCATIONS,
+    "北上广三网": DEFAULT_CN_LOCATIONS,
+    "国内": ("CN+eyeball-network",),
+    "中国": ("CN+eyeball-network",),
+    "中国大陆": ("CN+eyeball-network",),
+    "电信": ("CN+eyeball-network+AS4134",),
+    "中国电信": ("CN+eyeball-network+AS4134",),
+    "联通": ("CN+eyeball-network+AS4837",),
+    "中国联通": ("CN+eyeball-network+AS4837",),
+    "移动": ("CN+eyeball-network+AS9808",),
+    "中国移动": ("CN+eyeball-network+AS9808",),
+    "北京": ("Beijing+eyeball-network",),
+    "上海": ("Shanghai+eyeball-network",),
+    "南京": ("Nanjing+eyeball-network",),
+    "广州": ("Guangzhou+eyeball-network",),
+    "东莞": ("Dongguan+eyeball-network",),
+    "深圳": ("Shenzhen",),
+    "成都": ("Chengdu+eyeball-network",),
+    "武汉": ("Wuhan+eyeball-network",),
     "香港": ("HK",),
     "中国香港": ("HK",),
     "台湾": ("TW",),
@@ -71,10 +92,20 @@ _CN_LOCATION_TOKENS = frozenset(
         "shanghai",
         "guangzhou",
         "shenzhen",
+        "dongguan",
         "hangzhou",
         "chengdu",
         "wuhan",
         "nanjing",
+        "wuxi",
+        "changsha",
+        "zhengzhou",
+        "dalian",
+        "guilin",
+        "nanchang",
+        "nanning",
+        "wuhu",
+        "jinan",
         "chongqing",
         "tianjin",
         "suzhou",
@@ -85,8 +116,11 @@ _CN_LOCATION_TOKENS = frozenset(
         "上海",
         "广州",
         "深圳",
+        "东莞",
+        "南京",
         "杭州",
         "成都",
+        "武汉",
     }
 )
 
@@ -225,13 +259,15 @@ def parse_location_list(raw: Any) -> list[str]:
 
 
 def _is_cn_location(loc: str) -> bool:
-    low = loc.strip().lower()
-    return low in _CN_LOCATION_TOKENS or low.startswith("cn+") or low.startswith("china+")
+    head = loc.split("+", 1)[0].strip().lower()
+    return head in _CN_LOCATION_TOKENS
 
 
-def _is_cn_isp_location(loc: str) -> bool:
+def _is_cn_specific_location(loc: str) -> bool:
     low = loc.strip().lower()
-    return low.startswith("cn+") or low.startswith("china+")
+    if not _is_cn_location(loc):
+        return False
+    return low not in {"cn", "china"}
 
 
 def _format_node_location(country: str, city: str, *, city_name_zh: bool = True) -> str:
@@ -852,22 +888,35 @@ class MultiPingService:
         payloads_to_try: list[tuple[list[str], dict[str, Any]]] = [
             (used_locs, _make_payload(used_locs))
         ]
-        if used_locs:
-            # If fine-grained CN+ASxxxx probes were requested, first degrade them to generic CN
-            if any(_is_cn_isp_location(loc) for loc in used_locs):
-                degraded_cn: list[str] = []
-                for loc in used_locs:
-                    mapped = "CN" if _is_cn_isp_location(loc) else loc
-                    if mapped not in degraded_cn:
-                        degraded_cn.append(mapped)
-                if degraded_cn != used_locs:
-                    payloads_to_try.append((degraded_cn, _make_payload(degraded_cn)))
+        seen_candidates: set[tuple[str, ...]] = {tuple(used_locs)}
 
-            if not all_cn_only:
+        def _append_candidate(c_locs: list[str]) -> None:
+            key = tuple(c_locs)
+            if key not in seen_candidates:
+                seen_candidates.add(key)
+                payloads_to_try.append((c_locs, _make_payload(c_locs)))
+
+        if used_locs:
+            if all_cn_only:
+                # 1) If specific CN cities/tags fail 422, degrade to nationwide non-IDC 3-ISP
+                if any(_is_cn_specific_location(loc) for loc in used_locs):
+                    _append_candidate(list(DEFAULT_CN_THREE_ISP))
+                    _append_candidate(["CN+eyeball-network"])
+                    _append_candidate(["CN"])
+            else:
+                # Replace specific CN+... entries with generic CN before dropping CN
+                if any(_is_cn_specific_location(loc) for loc in used_locs):
+                    degraded_cn: list[str] = []
+                    for loc in used_locs:
+                        mapped = "CN" if _is_cn_specific_location(loc) else loc
+                        if mapped not in degraded_cn:
+                            degraded_cn.append(mapped)
+                    _append_candidate(degraded_cn)
+
                 non_cn_locs = [loc for loc in used_locs if not _is_cn_location(loc)]
                 if non_cn_locs and len(non_cn_locs) < len(used_locs):
-                    payloads_to_try.append((non_cn_locs, _make_payload(non_cn_locs)))
-                payloads_to_try.append(([], _make_payload([])))
+                    _append_candidate(non_cn_locs)
+                _append_candidate([])
 
         last_err = ""
         for idx, (candidate_locs, payload) in enumerate(payloads_to_try):

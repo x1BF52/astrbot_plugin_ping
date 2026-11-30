@@ -1646,7 +1646,7 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(schema_data["multiping_show_asn"]["default"])
         self.assertTrue(schema_data["city_name_zh"]["default"])
         self.assertEqual(schema_data["multiping_default_nodes"]["default"], 0)
-        self.assertIn("CN", schema_data["multiping_default_locations"]["default"])
+        self.assertIn("CN+eyeball-network", schema_data["multiping_default_locations"]["default"])
         self.assertNotIn("GB", schema_data["multiping_default_locations"]["default"])
 
         adv_items = schema_data["advanced"]["items"]
@@ -1659,7 +1659,13 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adv_items["multimtr_default_nodes"]["default"], 3)
         self.assertEqual(
             adv_items["cn_default_locations"]["default"],
-            ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+            [
+                "Beijing+eyeball-network",
+                "Shanghai+eyeball-network",
+                "Nanjing+eyeball-network",
+                "Guangzhou+eyeball-network",
+                "Dongguan+eyeball-network",
+            ],
         )
         self.assertEqual(adv_items["command_cooldown_seconds"]["default"], 3)
 
@@ -1908,10 +1914,18 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertIn("中国·上海 (中国电信)", md_mmtr)
         self.assertIn("AS4809", md_mmtr)
 
-        # 5) Domestic 3-ISP /cnping & /mtcping arbitrary port (22) & auto node count matching
+        # 5) Domestic non-IDC /cnping & /mtcping arbitrary port (22) & auto node count matching
         self.assertEqual(
             ping_service.parse_location_list("三网"),
-            ["CN+AS4134", "CN+AS4837", "CN+AS9808"],
+            [
+                "CN+eyeball-network+AS4134",
+                "CN+eyeball-network+AS4837",
+                "CN+eyeball-network+AS9808",
+            ],
+        )
+        self.assertEqual(
+            ping_service.parse_location_list("北上广"),
+            list(ping_service.DEFAULT_CN_LOCATIONS),
         )
         req_mtcp22, err_mtcp22 = ping_service.parse_ping_args("mtcp github.com:22")
         self.assertIsNone(err_mtcp22)
@@ -1977,10 +1991,13 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(res_cn.ok)
         self.assertEqual(len(sess_cn.posted), 2)
-        # Auto node count = len(DEFAULT_CN_LOCATIONS) = 3
-        self.assertEqual(len(sess_cn.posted[0][1]["locations"]), 3)
-        # Degraded fallback keeps CN with limit 3 instead of world
-        self.assertEqual(sess_cn.posted[1][1]["locations"], [{"magic": "CN", "limit": 3}])
+        # Auto node count = len(DEFAULT_CN_LOCATIONS) = 5
+        self.assertEqual(len(sess_cn.posted[0][1]["locations"]), 5)
+        # First fallback degrades to nationwide non-IDC 3-ISP (not foreign world)
+        self.assertEqual(
+            [loc["magic"] for loc in sess_cn.posted[1][1]["locations"]],
+            list(ping_service.DEFAULT_CN_THREE_ISP),
+        )
 
         # 4) Multi-node HTTP (/http)
         req_http, err_http = ping_service.parse_ping_args("http -l JP https://example.com/health")

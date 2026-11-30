@@ -175,14 +175,14 @@
     "description": "多节点默认地区列表（/mping、/mtcping、/mmtr、/http 共用）",
     "type": "list",
     "default": [
-      "CN",
+      "CN+eyeball-network",
       "HK",
       "JP",
       "SG",
       "US",
       "DE"
     ],
-    "hint": "Globalping 默认抽取的地区/国家代码（支持 CN、HK、JP、SG、US、DE、三网、电信、联通、移动等）；留空则由 Globalping 在全球随机均衡挑选节点。/cnping 与 /cnmtr 使用高级设置中的「国内多节点默认列表」。"
+    "hint": "Globalping 默认抽取的地区/国家代码（支持 CN+eyeball-network 国内普通网、HK、JP、SG、US、DE、北上广、三网、电信、联通、移动等）；留空则由 Globalping 在全球随机均衡挑选节点。/cnping 使用高级设置中的「国内多节点默认列表」。"
   },
   "output_markdown": {
     "description": "使用 Markdown 格式输出",
@@ -457,14 +457,16 @@
         "hint": "仅作用于 /mmtr（未传 --nodes 与 -l 时）。设为 0 表示自动等于「多节点默认地区列表」长度（最多 6）；因多节点 MTR 文本较长，建议 2~4。"
       },
       "cn_default_locations": {
-        "description": "国内多节点（/cnping、/cnmtr）默认节点列表",
+        "description": "国内多节点（/cnping）默认非 IDC 普通网列表",
         "type": "list",
         "default": [
-          "CN+AS4134",
-          "CN+AS4837",
-          "CN+AS9808"
+          "Beijing+eyeball-network",
+          "Shanghai+eyeball-network",
+          "Nanjing+eyeball-network",
+          "Guangzhou+eyeball-network",
+          "Dongguan+eyeball-network"
         ],
-        "hint": "仅作用于 /cnping 与 /cnmtr，节点数默认自动等于此列表长度（默认国内电信/联通/移动三网探针）；某运营商暂无探针时自动降级为国内随机探针(CN)。"
+        "hint": "仅作用于 /cnping（节点数自动等于此列表长度），默认选取华北(北京)、华东(上海/南京)、华南(广州/东莞)非 IDC 普通家宽网（eyeball-network），覆盖电信/联通/移动三网；单个城市探针离线时自动依次降级为全国三网普通网与国内普通网。/cnmtr 默认使用全国三网普通网 3 节点以控制输出长度。"
       },
       "multiping_max_nodes": {
         "description": "多节点探测单次允许的最大节点数",

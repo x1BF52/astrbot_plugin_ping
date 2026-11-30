@@ -69,6 +69,7 @@ from .mtr_probe import (
 )
 from .multiping_service import (
     DEFAULT_CN_LOCATIONS,
+    DEFAULT_CN_THREE_ISP,
     DEFAULT_MULTIPING_LOCATIONS,
     MultiHttpNodeResult,
     MultiHttpResult,
@@ -113,6 +114,7 @@ PingMode = Literal[
 __all__ = [
     "ALL_MULTI_DNS_PRESETS",
     "DEFAULT_CN_LOCATIONS",
+    "DEFAULT_CN_THREE_ISP",
     "DEFAULT_MULTI_DNS_PRESETS",
     "DEFAULT_MULTIPING_LOCATIONS",
     "DNS_ALIASES",

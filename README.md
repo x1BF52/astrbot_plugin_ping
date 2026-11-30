@@ -18,7 +18,7 @@
 - **公共 API 国内三网 / 全球多节点 Ping、TCPing、远程 MTR 与 HTTP 测速（`/mping`、`/mtcping`、`/cnping`、`/mmtr`、`/cnmtr`、`/http`）**：
   - 内置 **Globalping API v1** 与 **Check-Host.net JSON API** 两个免费免密钥公共数据源，默认 `auto` 自动容错回退（Globalping 限流或异常时自动切换 Check-Host），亦支持选填 Globalping 免费个人 Token 提升频率上限。
   - 全球默认包含国内节点（`CN`）及 `HK,JP,SG,US,DE`，支持 `-l 三网` / `-l 电信,联通,移动` / `-l CN,HK,JP,SG,US,DE` 等中英文地区与预设；默认节点数设为 `0` 时自动跟随默认地区列表长度（传入 `-l` 且未传 `--nodes` 时自动按所传地区数请求）。
-  - **国内三网专用指令**：`/cnping` 与 `/cnmtr` 默认调用国内电信（`AS4134`）、联通（`AS4837`）、移动（`AS9808`）三网探针（某运营商暂无探针时自动降级为国内随机探针 `CN`，不会偷偷回退成海外节点）。
+  - **国内非 IDC 普通网专用指令**：`/cnping` 默认选取华北（北京）、华东（上海/南京）、华南（广州/东莞）5 个非 IDC 普通家宽网（Globalping `eyeball-network`）探针，覆盖电信/联通/移动三网；`/cnmtr` 默认使用全国三网普通网 3 节点；某城市探针离线时自动依次降级为全国三网普通网 → 全国普通网 → 国内探针（不会偷偷回退成海外节点）。
   - **多节点任意端口 TCPing**：`/mtcping`（别名 `/mtcpping`，或 `/mping -p <端口>`）通过 Globalping `protocol: TCP` 与 Check-Host `check-tcp` 发起**真实 TCP 三次握手**，支持任意端口（22、80、443、3306、25565 等，绝不仅限 HTTP）。
   - **独立显示开关**：本地 Ping/TCPing/DNS 默认开启运营商与 ASN 显示（`show_ip_isp=true`）；多节点探测默认仅显示地理位置，运营商名称（`multiping_show_carrier`）与 ASN（`multiping_show_asn`）独立可开关（默认关闭）；城市名中文化（`city_name_zh`）默认开启。
 - **分级并发限流与单用户冷却（默认开启）**：
@@ -111,10 +111,10 @@ git clone https://github.com/x1BF52/astrbot_plugin_ping.git
 | `city_name_zh` | `true` | 多节点及 IP 归属地常见城市/运营商名称中文化 |
 | `show_ip_isp` | `true` | 仅控制本地 **Ping / TCPing / DNS** 是否显示运营商与 ASN |
 | `multiping_show_carrier` / `multiping_show_asn` | `false` / `false` | 独立控制多节点探测（`/mping`、`/mtcping`、`/cnping`、`/mmtr`、`/cnmtr`、`/http`）是否显示节点运营商名与 ASN；默认仅显示地理位置 |
-| `multiping_default_locations` | `CN,HK,JP,SG,US,DE` | `/mping`、`/mtcping`、`/mmtr`、`/http` 共用的默认地区列表 |
+| `multiping_default_locations` | `CN+eyeball-network, HK, JP, SG, US, DE` | `/mping`、`/mtcping`、`/mmtr`、`/http` 共用的默认地区列表（国内默认优先非 IDC 普通网） |
 | `multiping_default_nodes` | `0` | `/mping`、`/mtcping`、`/http` 默认节点数；`0` 表示自动等于默认地区列表长度 |
 | `advanced.multimtr_default_nodes` | `3` | 仅控制 `/mmtr` 默认节点数（`0` 表示自动等于默认地区列表长度，上限 6） |
-| `advanced.cn_default_locations` | `CN+AS4134, CN+AS4837, CN+AS9808` | 仅控制 `/cnping` 与 `/cnmtr` 默认国内三网探针（节点数自动等于列表长度） |
+| `advanced.cn_default_locations` | `Beijing / Shanghai / Nanjing / Guangzhou / Dongguan (+eyeball-network)` | 仅控制 `/cnping` 默认国内非 IDC 普通网列表（覆盖北/上/广附近三网，节点数自动等于列表长度）；`/cnmtr` 默认使用全国三网普通网 3 节点 |
 | `advanced.mtr_show_latency` / `mtr_show_loss` / `mtr_show_hop_isp` / `mtr_show_hop_asn` / `mtr_show_route_tag` | 全部 `false` | MTR（`/mtr`、`/mmtr`、`/cnmtr`）5 项独立显示开关；默认仅显示跳数、节点 IP 与地理位置 |
 | `advanced.command_cooldown_seconds` | `3` | 单用户指令冷却时间（秒，`0` 为关闭，`--help` 不受限制） |
 

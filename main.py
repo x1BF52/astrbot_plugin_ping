@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover - fallback for legacy AstrBot versions
 
 from .ping_service import (
     DEFAULT_CN_LOCATIONS,
+    DEFAULT_CN_THREE_ISP,
     DEFAULT_MULTI_DNS_PRESETS,
     DEFAULT_MULTIPING_LOCATIONS,
     MtrBackendMode,
@@ -817,7 +818,7 @@ class PingPlugin(Star):
                         default_nodes=0 if is_cn_mtr else opts.multimtr_default_nodes,
                         max_nodes=min(6, opts.multiping_max_nodes),
                         default_locations=(
-                            opts.cn_default_locations
+                            list(DEFAULT_CN_THREE_ISP)
                             if is_cn_mtr
                             else opts.multiping_default_locations
                         ),
