@@ -68,6 +68,8 @@ from .mtr_probe import (
     run_mtr_probe,
 )
 from .multiping_service import (
+    CN_MATRIX_TOKEN,
+    DEFAULT_CN_FALLBACK_LOCATIONS,
     DEFAULT_CN_LOCATIONS,
     DEFAULT_CN_THREE_ISP,
     DEFAULT_MULTIPING_LOCATIONS,
@@ -85,6 +87,7 @@ from .multiping_service import (
     parse_globalping_mtr_response,
     parse_globalping_response,
     parse_location_list,
+    select_cn_matrix_locations,
 )
 from .route_classifier import classify_hop_route, normalize_asn, summarize_route_path
 from .security import (
@@ -113,6 +116,8 @@ PingMode = Literal[
 
 __all__ = [
     "ALL_MULTI_DNS_PRESETS",
+    "CN_MATRIX_TOKEN",
+    "DEFAULT_CN_FALLBACK_LOCATIONS",
     "DEFAULT_CN_LOCATIONS",
     "DEFAULT_CN_THREE_ISP",
     "DEFAULT_MULTI_DNS_PRESETS",
@@ -189,6 +194,7 @@ __all__ = [
     "run_builtin_mtr",
     "run_mtr_probe",
     "run_tcp_probe",
+    "select_cn_matrix_locations",
     "summarize_route_path",
 ]
 
@@ -1569,13 +1575,14 @@ class PingService:
         locs: list[str],
         fallback_nodes: int = 6,
     ) -> int:
-        """Compute node count so explicit --nodes, explicit -l, or auto (0) always match expectations."""
+        """Compute node count so explicit --nodes, explicit -l, cn9 matrix, or auto (0) match expectations."""
+        matrix_slots = sum(9 if loc.strip().lower() == CN_MATRIX_TOKEN else 1 for loc in locs)
         if request.node_count is not None:
             raw = request.node_count
         elif request.locations:
-            raw = len(locs) or fallback_nodes
+            raw = matrix_slots or fallback_nodes
         elif default_nodes <= 0:
-            raw = len(locs) or fallback_nodes
+            raw = matrix_slots or fallback_nodes
         else:
             raw = default_nodes
         return max(1, min(raw, max_nodes))

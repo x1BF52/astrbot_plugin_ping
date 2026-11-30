@@ -902,94 +902,77 @@ class PingPlugin(Star):
 
         yield self._make_text_result(event, formatted, use_markdown=opts.use_markdown)
 
+    async def _dispatch_command(
+        self,
+        event: AstrMessageEvent,
+        args: GreedyStr,
+        *,
+        mode: PingMode,
+    ):
+        self._sync_command_filters()
+        if not self._is_registered_command_allowed(event, mode=mode):
+            return
+        async for res in self._handle_ping(event, str(args or ""), default_mode=mode):
+            yield res
+
     @filter.command("ping")
     async def ping_command(self, event: AstrMessageEvent, args: GreedyStr):
         """网络诊断主指令，支持 ICMP Ping、mtr、dns、tcp 与 multi 多节点模式（默认 /ping）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="ping"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="ping"):
+        async for res in self._dispatch_command(event, args, mode="ping"):
             yield res
 
     @filter.command("mtr")
     async def mtr_command(self, event: AstrMessageEvent, args: GreedyStr):
         """MTR 路由追踪快捷指令（默认 /mtr，可在配置页修改或清空禁用）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="mtr"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="mtr"):
+        async for res in self._dispatch_command(event, args, mode="mtr"):
             yield res
 
     @filter.command("dns")
     async def dns_command(self, event: AstrMessageEvent, args: GreedyStr):
         """仅 DNS 模式快捷指令，支持多次与多 DNS 服务器并发解析（默认 /dns）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="dns"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="dns"):
+        async for res in self._dispatch_command(event, args, mode="dns"):
             yield res
 
     @filter.command("tcping", alias={"tcpping"})
     async def tcping_command(self, event: AstrMessageEvent, args: GreedyStr):
         """TCPing 端口握手测速快捷指令（默认 /tcping、/tcpping）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="tcping"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="tcping"):
+        async for res in self._dispatch_command(event, args, mode="tcping"):
             yield res
 
     @filter.command("mping")
     async def multiping_command(self, event: AstrMessageEvent, args: GreedyStr):
         """公共 API 全球多节点 Ping / TCPing 快捷指令（默认 /mping）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="multiping"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="multiping"):
+        async for res in self._dispatch_command(event, args, mode="multiping"):
             yield res
 
     @filter.command("mtcping", alias={"mtcpping"})
     async def mtcping_command(self, event: AstrMessageEvent, args: GreedyStr):
         """公共 API 全球多节点 TCPing 任意端口握手测速快捷指令（默认 /mtcping、/mtcpping）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="mtcping"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="mtcping"):
+        async for res in self._dispatch_command(event, args, mode="mtcping"):
             yield res
 
     @filter.command("cnping")
     async def cnping_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """国内电信/联通/移动三网多节点 Ping / TCPing 快捷指令（默认 /cnping）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="cnping"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="cnping"):
+        """国内华北/华东/华南 × 电信/联通/移动非 IDC 普通网 Ping 快捷指令（默认 /cnping）。"""
+        async for res in self._dispatch_command(event, args, mode="cnping"):
             yield res
 
     @filter.command("mmtr")
     async def multimtr_command(self, event: AstrMessageEvent, args: GreedyStr):
         """Globalping 全球多节点远程 MTR 快捷指令（默认 /mmtr）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="multimtr"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="multimtr"):
+        async for res in self._dispatch_command(event, args, mode="multimtr"):
             yield res
 
     @filter.command("cnmtr")
     async def cnmtr_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """国内电信/联通/移动三网远程 MTR 快捷指令（默认 /cnmtr）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="cnmtr"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="cnmtr"):
+        """国内电信/联通/移动三网非 IDC 普通网远程 MTR 快捷指令（默认 /cnmtr）。"""
+        async for res in self._dispatch_command(event, args, mode="cnmtr"):
             yield res
 
     @filter.command("http")
     async def http_command(self, event: AstrMessageEvent, args: GreedyStr):
         """公共 API 全球多节点 HTTP/HTTPS 测速快捷指令（默认 /http）。"""
-        self._sync_command_filters()
-        if not self._is_registered_command_allowed(event, mode="http"):
-            return
-        async for res in self._handle_ping(event, str(args or ""), default_mode="http"):
+        async for res in self._dispatch_command(event, args, mode="http"):
             yield res
 
     @_custom_filter_decorator(_DynamicWakeFilter)

@@ -460,13 +460,9 @@
         "description": "国内多节点（/cnping）默认非 IDC 普通网列表",
         "type": "list",
         "default": [
-          "Beijing+eyeball-network",
-          "Shanghai+eyeball-network",
-          "Nanjing+eyeball-network",
-          "Guangzhou+eyeball-network",
-          "Dongguan+eyeball-network"
+          "cn9"
         ],
-        "hint": "仅作用于 /cnping（节点数自动等于此列表长度），默认选取华北(北京)、华东(上海/南京)、华南(广州/东莞)非 IDC 普通家宽网（eyeball-network），覆盖电信/联通/移动三网；单个城市探针离线时自动依次降级为全国三网普通网与国内普通网。/cnmtr 默认使用全国三网普通网 3 节点以控制输出长度。"
+        "hint": "仅作用于 /cnping。默认填 cn9（动态读取 Globalping 在线探针缓存 5 分钟，自动按华北/华东/华南 × 电信/联通/移动 9 宫格挑选非 IDC 普通网，优先北/上/广及周边城市，单格离线自动跳过不触发 422）；也可手动填写城市/ASN 列表。/cnmtr 默认使用全国三网普通网 3 节点。"
       },
       "multiping_max_nodes": {
         "description": "多节点探测单次允许的最大节点数",

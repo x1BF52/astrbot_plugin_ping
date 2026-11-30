@@ -20,35 +20,42 @@ from .route_classifier import classify_hop_route, normalize_asn, summarize_route
 MultiPingProviderMode = Literal["auto", "globalping", "check-host"]
 
 _GLOBALPING_BASE = "https://api.globalping.io/v1/measurements"
+_GLOBALPING_PROBES_URL = "https://api.globalping.io/v1/probes"
+_PROBES_CACHE_TTL_SECONDS = 300.0
 _CHECKHOST_PING_URL = "https://check-host.net/check-ping"
 _CHECKHOST_TCP_URL = "https://check-host.net/check-tcp"
 _CHECKHOST_HTTP_URL = "https://check-host.net/check-http"
 _CHECKHOST_RESULT_URL = "https://check-host.net/check-result"
-_USER_AGENT = "astrbot-plugin-ping/1.5 (+https://github.com/x1BF52/astrbot_plugin_ping)"
+_USER_AGENT = "astrbot-plugin-ping/1.4 (+https://github.com/x1BF52/astrbot_plugin_ping)"
 
 _COUNTRY_ZH = COUNTRY_ZH
 
+CN_MATRIX_TOKEN = "cn9"
 DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("CN+eyeball-network", "HK", "JP", "SG", "US", "DE")
 DEFAULT_CN_THREE_ISP: tuple[str, ...] = (
     "CN+eyeball-network+AS4134",
     "CN+eyeball-network+AS4837",
     "CN+eyeball-network+AS9808",
 )
-DEFAULT_CN_LOCATIONS: tuple[str, ...] = (
+DEFAULT_CN_FALLBACK_LOCATIONS: tuple[str, ...] = (
     "Beijing+eyeball-network",
     "Shanghai+eyeball-network",
     "Nanjing+eyeball-network",
     "Guangzhou+eyeball-network",
     "Dongguan+eyeball-network",
 )
+DEFAULT_CN_LOCATIONS: tuple[str, ...] = (CN_MATRIX_TOKEN,)
 
 _LOCATION_PRESETS: dict[str, tuple[str, ...]] = {
     "三网": DEFAULT_CN_THREE_ISP,
     "cn3": DEFAULT_CN_THREE_ISP,
     "china3": DEFAULT_CN_THREE_ISP,
     "国内三网": DEFAULT_CN_THREE_ISP,
-    "北上广": DEFAULT_CN_LOCATIONS,
-    "北上广三网": DEFAULT_CN_LOCATIONS,
+    "cn9": (CN_MATRIX_TOKEN,),
+    "九宫格": (CN_MATRIX_TOKEN,),
+    "国内九宫格": (CN_MATRIX_TOKEN,),
+    "北上广": (CN_MATRIX_TOKEN,),
+    "北上广三网": (CN_MATRIX_TOKEN,),
     "国内": ("CN+eyeball-network",),
     "中国": ("CN+eyeball-network",),
     "中国大陆": ("CN+eyeball-network",),
@@ -260,7 +267,7 @@ def parse_location_list(raw: Any) -> list[str]:
 
 def _is_cn_location(loc: str) -> bool:
     head = loc.split("+", 1)[0].strip().lower()
-    return head in _CN_LOCATION_TOKENS
+    return head == CN_MATRIX_TOKEN or head in _CN_LOCATION_TOKENS
 
 
 def _is_cn_specific_location(loc: str) -> bool:
@@ -268,6 +275,155 @@ def _is_cn_specific_location(loc: str) -> bool:
     if not _is_cn_location(loc):
         return False
     return low not in {"cn", "china"}
+
+
+_CT_ASNS = frozenset({4134, 4809, 4812, 4847, 58466, 134762, 134764, 134770, 134774})
+_CU_ASNS = frozenset({4837, 4808, 9929, 10099, 17621, 17622, 17623, 17816})
+_CM_ASNS = frozenset({9808, 58807, 58453, 24400, 24445, 56040, 56041, 56042, 56044, 56045, 56046, 56047, 56048})
+
+_REGION_CITY_PRIORITY: dict[str, tuple[str, int]] = {
+    # North (华北 / 北方, Beijing first)
+    "beijing": ("north", 0),
+    "tianjin": ("north", 1),
+    "shijiazhuang": ("north", 2),
+    "langfang": ("north", 2),
+    "baoding": ("north", 2),
+    "tangshan": ("north", 2),
+    "dalian": ("north", 3),
+    "shenyang": ("north", 3),
+    "jinan": ("north", 3),
+    "qingdao": ("north", 3),
+    "zhengzhou": ("north", 4),
+    "puyang": ("north", 4),
+    "taiyuan": ("north", 4),
+    "xi'an": ("north", 4),
+    "xian": ("north", 4),
+    "harbin": ("north", 5),
+    "changchun": ("north", 5),
+    # East (华东, Shanghai first)
+    "shanghai": ("east", 0),
+    "suzhou": ("east", 1),
+    "wuxi": ("east", 1),
+    "hangzhou": ("east", 1),
+    "nanjing": ("east", 1),
+    "ningbo": ("east", 2),
+    "changzhou": ("east", 2),
+    "nantong": ("east", 2),
+    "jiaxing": ("east", 2),
+    "hefei": ("east", 2),
+    "wuhu": ("east", 2),
+    "fuzhou": ("east", 3),
+    "xiamen": ("east", 3),
+    "nanchang": ("east", 3),
+    "wuhan": ("east", 4),
+    # South (华南, Guangzhou first)
+    "guangzhou": ("south", 0),
+    "shenzhen": ("south", 1),
+    "dongguan": ("south", 1),
+    "foshan": ("south", 1),
+    "zhuhai": ("south", 1),
+    "huizhou": ("south", 2),
+    "zhongshan": ("south", 2),
+    "jiangmen": ("south", 2),
+    "shantou": ("south", 2),
+    "guilin": ("south", 3),
+    "nanning": ("south", 3),
+    "changsha": ("south", 3),
+    "haikou": ("south", 3),
+    "chengdu": ("south", 4),
+    "chongqing": ("south", 4),
+    "kunming": ("south", 4),
+    "guiyang": ("south", 4),
+}
+
+
+def _classify_cn_probe_carrier(asn: int, network: str) -> str:
+    if asn in _CT_ASNS:
+        return "ct"
+    if asn in _CU_ASNS:
+        return "cu"
+    if asn in _CM_ASNS:
+        return "cm"
+    low = (network or "").lower()
+    if "telecom" in low or "chinanet" in low:
+        return "ct"
+    if "unicom" in low or "china169" in low:
+        return "cu"
+    if "mobile" in low or "cmnet" in low:
+        return "cm"
+    return ""
+
+
+def _classify_cn_probe_region(city: str, lat: float | None, lon: float | None) -> tuple[str, int]:
+    low = (city or "").strip().lower()
+    if low in _REGION_CITY_PRIORITY:
+        return _REGION_CITY_PRIORITY[low]
+    if lat is not None:
+        if lat >= 34.5:
+            return "north", 6
+        if lat >= 27.0 and (lon is None or lon >= 113.0):
+            return "east", 6
+        return "south", 6
+    return "south", 9
+
+
+def select_cn_matrix_locations(
+    probes: list[dict[str, Any]],
+    *,
+    max_slots: int = 9,
+) -> list[str]:
+    """Select up to 9 live non-IDC (eyeball-network) CN probes across 3 regions x 3 ISPs.
+
+    Regions: north (Beijing & nearby), east (Shanghai & nearby), south (Guangzhou & nearby).
+    Carriers: ct (China Telecom), cu (China Unicom), cm (China Mobile).
+    Offline slots are skipped automatically so Globalping never rejects the whole batch with 422.
+    """
+    candidates: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
+    for probe in probes:
+        if not isinstance(probe, dict):
+            continue
+        loc = probe.get("location")
+        if not isinstance(loc, dict) or str(loc.get("country") or "").upper() != "CN":
+            continue
+        tags = probe.get("tags")
+        if not isinstance(tags, list) or "eyeball-network" not in tags:
+            continue
+        city = str(loc.get("city") or "").strip()
+        asn_raw = loc.get("asn")
+        if not city or not isinstance(asn_raw, int) or asn_raw <= 0:
+            continue
+        carrier = _classify_cn_probe_carrier(asn_raw, str(loc.get("network") or ""))
+        if not carrier:
+            continue
+        lat = _parse_float(loc.get("latitude"))
+        lon = _parse_float(loc.get("longitude"))
+        region, prio = _classify_cn_probe_region(city, lat, lon)
+        candidates.setdefault((region, carrier), []).append((prio, city, asn_raw))
+
+    selected: list[str] = []
+    seen_city_asn: set[tuple[str, int]] = set()
+    for region in ("north", "east", "south"):
+        for carrier in ("ct", "cu", "cm"):
+            slot_list = candidates.get((region, carrier))
+            if not slot_list:
+                continue
+            slot_list.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _prio, city, asn in slot_list:
+                key = (city.lower(), asn)
+                if key in seen_city_asn:
+                    continue
+                seen_city_asn.add(key)
+                selected.append(f"{city}+AS{asn}+eyeball-network")
+                break
+            if len(selected) >= max_slots:
+                return selected
+    return selected
+
+
+def _aggregate_node_status(nodes: list[Any]) -> tuple[bool, str]:
+    any_ok = any(n.ok for n in nodes)
+    all_ok = all(n.ok for n in nodes)
+    return any_ok, ("ok" if all_ok else ("partial" if any_ok else "timeout"))
 
 
 def _format_node_location(country: str, city: str, *, city_name_zh: bool = True) -> str:
@@ -823,6 +979,72 @@ class MultiPingService:
         session_getter: Callable[[], Awaitable[aiohttp.ClientSession]],
     ) -> None:
         self._get_session = session_getter
+        self._probes_cache: list[dict[str, Any]] | None = None
+        self._probes_cache_expires: float = 0.0
+
+    async def _get_globalping_probes(
+        self,
+        *,
+        timeout_seconds: float,
+        proxy: str,
+    ) -> list[dict[str, Any]]:
+        """Fetch and cache Globalping online probes list (5 min TTL) for dynamic CN 3x3 selection."""
+        now = time.monotonic()
+        if self._probes_cache is not None and self._probes_cache_expires > now:
+            return self._probes_cache
+
+        session = await self._get_session()
+        proxy_arg = proxy.strip() or None
+        headers = {
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+            "User-Agent": _USER_AGENT,
+        }
+        req_timeout = aiohttp.ClientTimeout(total=min(6.0, max(2.0, timeout_seconds)))
+        try:
+            async with session.get(
+                _GLOBALPING_PROBES_URL,
+                headers=headers,
+                timeout=req_timeout,
+                proxy=proxy_arg,
+            ) as resp:
+                if resp.status != 200:
+                    return []
+                data = await resp.json(content_type=None)
+            if isinstance(data, list):
+                self._probes_cache = data
+                self._probes_cache_expires = now + _PROBES_CACHE_TTL_SECONDS
+                return data
+        except Exception:
+            return []
+        return []
+
+    async def _expand_cn_matrix_locations(
+        self,
+        locations: list[str],
+        *,
+        node_count: int,
+        timeout_seconds: float,
+        proxy: str,
+    ) -> list[str]:
+        """Expand 'cn9' sentinel into live 3-region x 3-ISP non-IDC CN probes."""
+        if not any(loc.strip().lower() == CN_MATRIX_TOKEN for loc in locations):
+            return list(locations)
+
+        probes = await self._get_globalping_probes(timeout_seconds=timeout_seconds, proxy=proxy)
+        matrix_locs = select_cn_matrix_locations(probes, max_slots=min(node_count, 9))
+        if not matrix_locs:
+            matrix_locs = list(DEFAULT_CN_FALLBACK_LOCATIONS)
+
+        expanded: list[str] = []
+        for loc in locations:
+            if loc.strip().lower() == CN_MATRIX_TOKEN:
+                for mloc in matrix_locs:
+                    if mloc not in expanded:
+                        expanded.append(mloc)
+            elif loc not in expanded:
+                expanded.append(loc)
+        return expanded
 
     # ------------------------------------------------------------------
     # Shared Globalping & Check-Host runners
@@ -882,7 +1104,12 @@ class MultiPingService:
 
         deadline = time.monotonic() + float(timeout_seconds)
         measurement_id = ""
-        used_locs = list(locations)
+        used_locs = await self._expand_cn_matrix_locations(
+            locations,
+            node_count=node_count,
+            timeout_seconds=min(6.0, float(timeout_seconds) / 3.0),
+            proxy=proxy,
+        )
         all_cn_only = bool(used_locs) and all(_is_cn_location(loc) for loc in used_locs)
 
         payloads_to_try: list[tuple[list[str], dict[str, Any]]] = [
@@ -1138,11 +1365,10 @@ class MultiPingService:
                             error_message="等待 Globalping 多节点结果超时，未获取到探测数据。",
                         )
                     else:
-                        any_ok = any(n.ok for n in nodes)
-                        all_ok = all(n.ok for n in nodes)
+                        any_ok, status = _aggregate_node_status(nodes)
                         res = MultiPingResult(
                             ok=any_ok,
-                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            status=status,
                             target=target,
                             provider="globalping",
                             port=port,
@@ -1183,11 +1409,10 @@ class MultiPingService:
                             error_message="等待 Check-Host 多节点结果超时。",
                         )
                     else:
-                        any_ok = any(n.ok for n in nodes)
-                        all_ok = all(n.ok for n in nodes)
+                        any_ok, status = _aggregate_node_status(nodes)
                         res = MultiPingResult(
                             ok=any_ok,
-                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            status=status,
                             target=target,
                             provider="check-host",
                             port=port,
@@ -1274,11 +1499,10 @@ class MultiPingService:
                 error_message="等待 Globalping 多节点 MTR 结果超时。",
             )
 
-        any_ok = any(n.ok for n in nodes)
-        all_ok = all(n.ok for n in nodes)
+        any_ok, status = _aggregate_node_status(nodes)
         return MultiMtrResult(
             ok=any_ok,
-            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+            status=status,
             target=target,
             port=port,
             probes_per_hop=safe_packets,
@@ -1375,11 +1599,10 @@ class MultiPingService:
                             error_message="等待 Globalping HTTP 探测结果超时。",
                         )
                     else:
-                        any_ok = any(n.ok for n in nodes)
-                        all_ok = all(n.ok for n in nodes)
+                        any_ok, status = _aggregate_node_status(nodes)
                         res = MultiHttpResult(
                             ok=any_ok,
-                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            status=status,
                             target=host,
                             url=url_str,
                             provider="globalping",
@@ -1418,11 +1641,10 @@ class MultiPingService:
                             error_message="等待 Check-Host HTTP 探测结果超时。",
                         )
                     else:
-                        any_ok = any(n.ok for n in nodes)
-                        all_ok = all(n.ok for n in nodes)
+                        any_ok, status = _aggregate_node_status(nodes)
                         res = MultiHttpResult(
                             ok=any_ok,
-                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            status=status,
                             target=host,
                             url=url_str,
                             provider="check-host",

@@ -1659,13 +1659,7 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adv_items["multimtr_default_nodes"]["default"], 3)
         self.assertEqual(
             adv_items["cn_default_locations"]["default"],
-            [
-                "Beijing+eyeball-network",
-                "Shanghai+eyeball-network",
-                "Nanjing+eyeball-network",
-                "Guangzhou+eyeball-network",
-                "Dongguan+eyeball-network",
-            ],
+            ["cn9"],
         )
         self.assertEqual(adv_items["command_cooldown_seconds"]["default"], 3)
 
@@ -1914,7 +1908,27 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         self.assertIn("中国·上海 (中国电信)", md_mmtr)
         self.assertIn("AS4809", md_mmtr)
 
-        # 5) Domestic non-IDC /cnping & /mtcping arbitrary port (22) & auto node count matching
+        # 5) Dynamic 3x3 non-IDC CN matrix selector (excludes IDC, skips offline slots cleanly)
+        sample_probes = [
+            {"location": {"country": "CN", "city": "Beijing", "asn": 37963, "network": "Alibaba"}, "tags": ["datacenter-network"]},
+            {"location": {"country": "CN", "city": "Dalian", "asn": 134762, "network": "CHINANET"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Beijing", "asn": 4808, "network": "China Unicom Beijing"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Beijing", "asn": 56041, "network": "China Mobile"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Nanjing", "asn": 4134, "network": "Chinanet"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Shanghai", "asn": 4837, "network": "China Unicom"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Wuxi", "asn": 56046, "network": "China Mobile"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Dongguan", "asn": 4134, "network": "Chinanet"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Guilin", "asn": 4837, "network": "China Unicom"}, "tags": ["eyeball-network"]},
+            {"location": {"country": "CN", "city": "Guangzhou", "asn": 56040, "network": "China Mobile"}, "tags": ["eyeball-network"]},
+        ]
+        matrix_9 = ping_service.select_cn_matrix_locations(sample_probes, max_slots=9)
+        self.assertEqual(len(matrix_9), 9)
+        self.assertNotIn("Beijing+AS37963+eyeball-network", matrix_9)
+        self.assertIn("Beijing+AS4808+eyeball-network", matrix_9)
+        self.assertIn("Shanghai+AS4837+eyeball-network", matrix_9)
+        self.assertIn("Guangzhou+AS56040+eyeball-network", matrix_9)
+
+        # Domestic presets & /mtcping arbitrary port (22) & auto node count matching
         self.assertEqual(
             ping_service.parse_location_list("三网"),
             [
@@ -1923,10 +1937,7 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
                 "CN+eyeball-network+AS9808",
             ],
         )
-        self.assertEqual(
-            ping_service.parse_location_list("北上广"),
-            list(ping_service.DEFAULT_CN_LOCATIONS),
-        )
+        self.assertEqual(ping_service.parse_location_list("北上广"), ["cn9"])
         req_mtcp22, err_mtcp22 = ping_service.parse_ping_args("mtcp github.com:22")
         self.assertIsNone(err_mtcp22)
         assert req_mtcp22 is not None
@@ -1957,7 +1968,8 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
         assert req_cn is not None
         self.assertEqual(req_cn.mode, "cnping")
 
-        # CN-only 422 on CN+ASxxxx degrades to generic CN (NOT foreign world)
+        # CN-only 422 on cn9 fallback (when /v1/probes fails -> static fallback -> 3-ISP non-IDC)
+        probes_500 = _FakeHttpResponse(500, {})
         cn_422 = _FakeHttpResponse(422, {"error": {"message": "No probes"}})
         cn_ok_post = _FakeHttpResponse(202, {"id": "cn_fb"})
         cn_ok_get = _FakeHttpResponse(
@@ -1977,7 +1989,7 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
                 ],
             },
         )
-        sess_cn = _FakeSession([cn_422, cn_ok_post], [cn_ok_get])
+        sess_cn = _FakeSession([cn_422, cn_ok_post], [probes_500, cn_ok_get])
 
         async def _get_sess_cn():
             return sess_cn
@@ -1991,7 +2003,7 @@ class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(res_cn.ok)
         self.assertEqual(len(sess_cn.posted), 2)
-        # Auto node count = len(DEFAULT_CN_LOCATIONS) = 5
+        # Fallback static list has 5 entries; total node budget from cn9 is 9
         self.assertEqual(len(sess_cn.posted[0][1]["locations"]), 5)
         # First fallback degrades to nationwide non-IDC 3-ISP (not foreign world)
         self.assertEqual(
