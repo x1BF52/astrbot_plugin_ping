@@ -1,4 +1,4 @@
-"""Core ping orchestration, command argument parsing, and backwards-compatible exports."""
+"""Core ping/MTR/DNS/TCPing/Multi-node API orchestration, argument parsing, and public exports."""
 
 from __future__ import annotations
 
@@ -9,22 +9,36 @@ import ipaddress
 import re
 import shlex
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
 from .dns_resolver import (
+    ALL_MULTI_DNS_PRESETS,
+    DEFAULT_MULTI_DNS_PRESETS,
     DNS_ALIASES,
     DNS_PRESETS,
+    DNS_RECORD_TYPES,
+    DnsRecord,
     DnsResolver,
+    DnsServerQueryResult,
     DnsServerSpec,
     IpVersionMode,
     build_dns_query,
     parse_dns_response,
+    parse_dns_response_detailed,
     parse_dns_spec,
+    parse_multi_dns_specs,
     resolve_dns_preset,
 )
-from .formatting import format_help_message, format_ping_result
+from .formatting import (
+    format_dns_result,
+    format_help_message,
+    format_mtr_result,
+    format_multiping_result,
+    format_ping_result,
+    format_tcping_result,
+)
 from .geo_lookup import GeoLookupService, IpGeoInfo
 from .icmp_probe import (
     PingBackendMode,
@@ -38,27 +52,68 @@ from .icmp_probe import (
     run_builtin_icmp,
     run_ping_subprocess,
 )
+from .mtr_probe import (
+    MtrBackendMode,
+    MtrHop,
+    mask_private_hops,
+    parse_mtr_icmp_packet,
+    parse_mtr_json_output,
+    parse_mtr_report_output,
+    parse_tracert_output,
+    run_builtin_mtr,
+    run_mtr_probe,
+)
+from .multiping_service import (
+    DEFAULT_MULTIPING_LOCATIONS,
+    MultiPingNodeResult,
+    MultiPingProviderMode,
+    MultiPingResult,
+    MultiPingService,
+    parse_checkhost_results,
+    parse_globalping_response,
+    parse_location_list,
+)
 from .security import (
     classify_blocked_ip,
+    extract_host_and_port,
     is_blocked_local_hostname,
     is_public_routable_ip,
     normalize_target,
     parse_trigger_list,
     strip_ip_zone,
 )
+from .tcp_probe import run_tcp_probe
+
+PingMode = Literal["ping", "mtr", "dns", "tcping", "multiping"]
 
 __all__ = [
+    "ALL_MULTI_DNS_PRESETS",
+    "DEFAULT_MULTI_DNS_PRESETS",
+    "DEFAULT_MULTIPING_LOCATIONS",
     "DNS_ALIASES",
     "DNS_PRESETS",
+    "DNS_RECORD_TYPES",
+    "DnsLookupResult",
+    "DnsRecord",
     "DnsResolver",
+    "DnsServerQueryResult",
     "DnsServerSpec",
     "GeoLookupService",
     "IpGeoInfo",
     "IpVersionMode",
+    "MtrBackendMode",
+    "MtrHop",
+    "MtrResult",
+    "MultiPingNodeResult",
+    "MultiPingProviderMode",
+    "MultiPingResult",
+    "MultiPingService",
     "PingBackendMode",
+    "PingMode",
     "PingRequest",
     "PingResult",
     "PingService",
+    "TcpPingResult",
     "_extract_ttl_from_ancdata",
     "_icmp_checksum",
     "build_dns_query",
@@ -66,18 +121,36 @@ __all__ = [
     "build_ping_command",
     "classify_blocked_ip",
     "decode_process_output",
+    "extract_host_and_port",
+    "format_dns_result",
     "format_help_message",
+    "format_mtr_result",
+    "format_multiping_result",
     "format_ping_result",
+    "format_tcping_result",
     "is_blocked_local_hostname",
     "is_public_routable_ip",
+    "mask_private_hops",
     "normalize_target",
+    "parse_checkhost_results",
     "parse_dns_response",
+    "parse_dns_response_detailed",
     "parse_dns_spec",
+    "parse_globalping_response",
     "parse_icmp_echo_reply",
+    "parse_location_list",
+    "parse_mtr_icmp_packet",
+    "parse_mtr_json_output",
+    "parse_mtr_report_output",
+    "parse_multi_dns_specs",
     "parse_ping_args",
     "parse_ping_output",
+    "parse_tracert_output",
     "parse_trigger_list",
     "resolve_dns_preset",
+    "run_builtin_mtr",
+    "run_mtr_probe",
+    "run_tcp_probe",
 ]
 
 _V4_FLAGS = frozenset({"-4", "--v4", "--ipv4", "v4", "ipv4"})
@@ -85,11 +158,54 @@ _V6_FLAGS = frozenset({"-6", "--v6", "--ipv6", "v6", "ipv6"})
 _HELP_FLAGS = frozenset({"-h", "--help", "help", "帮助", "?"})
 _COUNT_FLAGS = frozenset({"-c", "-n", "--count"})
 _DNS_FLAGS = frozenset({"-d", "-dns", "--dns"})
+_PORT_FLAGS = frozenset({"-p", "--port"})
+_HOPS_FLAGS = frozenset({"-H", "--hops", "--max-hops"})
+_RECORD_TYPE_FLAGS = frozenset({"-t", "--type"})
+_LOC_FLAGS = frozenset({"-l", "--loc", "--location", "--locations"})
+_NODES_FLAGS = frozenset({"-N", "--nodes", "--limit"})
+_PROVIDER_FLAGS = frozenset({"--provider", "--api-provider"})
+
+_MODE_FLAGS: dict[str, PingMode] = {
+    "--mtr": "mtr",
+    "-m": "mtr",
+    "--trace": "mtr",
+    "--traceroute": "mtr",
+    "--dns-only": "dns",
+    "--only-dns": "dns",
+    "-D": "dns",
+    "--tcp": "tcping",
+    "--tcping": "tcping",
+    "--tcpping": "tcping",
+    "-T": "tcping",
+    "--multi": "multiping",
+    "--multiping": "multiping",
+    "--global": "multiping",
+    "--api": "multiping",
+    "-g": "multiping",
+}
+
+_MODE_SUBCOMMANDS: dict[str, PingMode] = {
+    "mtr": "mtr",
+    "trace": "mtr",
+    "traceroute": "mtr",
+    "dns": "dns",
+    "nslookup": "dns",
+    "dig": "dns",
+    "tcp": "tcping",
+    "tcping": "tcping",
+    "tcpping": "tcping",
+    "multi": "multiping",
+    "mping": "multiping",
+    "multiping": "multiping",
+    "global": "multiping",
+    "globalping": "multiping",
+    "api": "multiping",
+}
 
 
 @dataclass
 class PingRequest:
-    """Parsed user ping command parameters."""
+    """Parsed user command parameters across ping, MTR, DNS-only, TCPing, and multi-node modes."""
 
     raw_target: str = ""
     host: str = ""
@@ -97,11 +213,20 @@ class PingRequest:
     count: int = 4
     dns_override: str = ""
     help_requested: bool = False
+    mode: PingMode = "ping"
+    port: int | None = None
+    max_hops: int | None = None
+    dns_servers: list[str] = field(default_factory=list)
+    dns_record_type: str = ""
+    locations: list[str] = field(default_factory=list)
+    node_count: int | None = None
+    api_provider: str = ""
+    count_explicit: bool = False
 
 
 @dataclass
 class PingResult:
-    """Structured result for a local ping execution."""
+    """Structured result for a local ICMP ping execution."""
 
     ok: bool
     status: str
@@ -126,13 +251,91 @@ class PingResult:
     block_reason: str = ""
 
 
-def _parse_count_value(raw_value: str, *, max_count: int) -> tuple[int | None, str | None]:
+@dataclass
+class TcpPingResult:
+    """Structured result for a local TCPing execution."""
+
+    ok: bool
+    status: str
+    target: str
+    port: int = 80
+    resolved_ip: str = ""
+    ip_version: str = ""
+    dns_server: str = ""
+    other_ips: list[str] = field(default_factory=list)
+    sent: int = 0
+    received: int = 0
+    lost: int = 0
+    loss_pct: float = 100.0
+    min_ms: float | None = None
+    avg_ms: float | None = None
+    max_ms: float | None = None
+    mdev_ms: float | None = None
+    rtts_ms: list[float] = field(default_factory=list)
+    refused_count: int = 0
+    timeout_count: int = 0
+    geo: IpGeoInfo | None = None
+    geo_failed: bool = False
+    error_message: str = ""
+    block_reason: str = ""
+
+
+@dataclass
+class DnsLookupResult:
+    """Structured result for a DNS-only (multi-DNS / multi-attempt) resolution."""
+
+    ok: bool
+    status: str
+    target: str
+    query_type: str = "A + AAAA"
+    attempts_per_server: int = 1
+    server_results: list[DnsServerQueryResult] = field(default_factory=list)
+    unique_ips: list[str] = field(default_factory=list)
+    unique_records: list[str] = field(default_factory=list)
+    consistent: bool = True
+    ip_geos: dict[str, IpGeoInfo] = field(default_factory=dict)
+    error_message: str = ""
+    block_reason: str = ""
+
+
+@dataclass
+class MtrResult:
+    """Structured result for an MTR route trace."""
+
+    ok: bool
+    status: str
+    target: str
+    resolved_ip: str = ""
+    ip_version: str = ""
+    dns_server: str = ""
+    backend: str = ""
+    max_hops: int = 20
+    probes_per_hop: int = 3
+    reached_target: bool = False
+    hops: list[MtrHop] = field(default_factory=list)
+    geo: IpGeoInfo | None = None
+    geo_failed: bool = False
+    error_message: str = ""
+    block_reason: str = ""
+
+
+def _parse_int_range(
+    raw_value: str,
+    *,
+    label: str,
+    min_val: int,
+    max_val: int,
+) -> tuple[int | None, str | None]:
     if not raw_value.isdigit():
-        return None, f"无效的 Ping 次数：{raw_value}，请输入 1 ~ {max_count} 之间的整数。"
+        return None, f"无效的{label}：{raw_value}，请输入 {min_val} ~ {max_val} 之间的整数。"
     val = int(raw_value)
-    if val < 1 or val > max_count:
-        return None, f"Ping 次数必须在 1 ~ {max_count} 之间（当前输入：{val}）。"
+    if val < min_val or val > max_val:
+        return None, f"{label}必须在 {min_val} ~ {max_val} 之间（当前输入：{val}）。"
     return val, None
+
+
+def _parse_count_value(raw_value: str, *, max_count: int) -> tuple[int | None, str | None]:
+    return _parse_int_range(raw_value, label="Ping 次数", min_val=1, max_val=max_count)
 
 
 def parse_ping_args(
@@ -142,13 +345,17 @@ def parse_ping_args(
     max_count: int = 10,
     allow_custom_dns: bool = True,
     primary_cmd: str = "/ping",
+    default_mode: PingMode = "ping",
+    max_hops_limit: int = 30,
+    max_nodes_limit: int = 12,
+    mtr_default_count: int = 3,
 ) -> tuple[PingRequest | None, str | None]:
-    """Parse ping command arguments into a PingRequest or return an error message."""
+    """Parse command arguments across ping, MTR, DNS-only, TCPing, and multi-node API modes."""
     safe_default = max(1, min(default_count, max_count))
     cmd = primary_cmd.strip() or "/ping"
     text = (raw_args or "").strip()
     if not text:
-        return PingRequest(count=safe_default, help_requested=True), None
+        return PingRequest(count=safe_default, mode=default_mode, help_requested=True), None
 
     try:
         tokens = shlex.split(text)
@@ -156,23 +363,36 @@ def parse_ping_args(
         tokens = text.split()
 
     if not tokens:
-        return PingRequest(count=safe_default, help_requested=True), None
+        return PingRequest(count=safe_default, mode=default_mode, help_requested=True), None
 
+    mode: PingMode = default_mode
+    mode_explicit = default_mode != "ping"
     ip_version: IpVersionMode = "auto"
     count: int | None = None
-    dns_override = ""
+    dns_tokens: list[str] = []
+    port: int | None = None
+    max_hops: int | None = None
+    dns_record_type = ""
+    locations: list[str] = []
+    node_count: int | None = None
+    api_provider = ""
     positionals: list[str] = []
 
-    def _set_dns(val: str) -> str | None:
-        nonlocal dns_override
+    def _set_mode(new_mode: PingMode) -> str | None:
+        nonlocal mode, mode_explicit
+        if mode_explicit and mode != new_mode:
+            return f"参数冲突：不能同时指定多种模式（{mode} 与 {new_mode}）。"
+        mode = new_mode
+        mode_explicit = True
+        return None
+
+    def _add_dns(val: str) -> str | None:
         if not allow_custom_dns:
             return "管理员已在后台禁用单次自定义 DNS 参数。"
         cleaned = val.strip()
         if not cleaned or cleaned.startswith("-"):
             return "DNS 参数缺少有效服务器地址，例如：-d 223.5.5.5 或 -d ali。"
-        if dns_override:
-            return "参数冲突：请勿重复指定多个 DNS 服务器。"
-        dns_override = cleaned
+        dns_tokens.append(cleaned)
         return None
 
     idx = 0
@@ -180,8 +400,25 @@ def parse_ping_args(
         tok = tokens[idx]
         low = tok.lower()
 
-        if low in _HELP_FLAGS:
-            return PingRequest(count=safe_default, help_requested=True), None
+        if tok == "-h" or low in {"--help", "help", "帮助", "?"}:
+            return PingRequest(count=safe_default, mode=mode, help_requested=True), None
+
+        # Subcommand mode selection as the very first token under /ping
+        if idx == 0 and not mode_explicit and low in _MODE_SUBCOMMANDS:
+            err = _set_mode(_MODE_SUBCOMMANDS[low])
+            if err:
+                return None, err
+            idx += 1
+            continue
+
+        # Explicit mode flags (short flags are case-sensitive: -m, -D, -T, -g; long flags are case-insensitive)
+        matched_mode_flag = _MODE_FLAGS.get(tok) if not tok.startswith("--") else _MODE_FLAGS.get(low)
+        if matched_mode_flag is not None:
+            err = _set_mode(matched_mode_flag)
+            if err:
+                return None, err
+            idx += 1
+            continue
 
         if low in _V4_FLAGS:
             if ip_version == "v6":
@@ -197,7 +434,7 @@ def parse_ping_args(
             idx += 1
             continue
 
-        if low in _COUNT_FLAGS:
+        if tok in {"-c", "-n"} or low == "--count":
             if idx + 1 >= len(tokens):
                 return None, f"参数 `{tok}` 缺少次数数值，例如：`{tok} 4`。"
             parsed_count, err = _parse_count_value(tokens[idx + 1], max_count=max_count)
@@ -207,7 +444,9 @@ def parse_ping_args(
             idx += 2
             continue
 
-        inline_count = re.fullmatch(r"(?:-c|-n|--count|c)=?(\d+)", low)
+        inline_count = re.fullmatch(r"(?:-c|-n|--count|c)=?(\d+)", tok) or re.fullmatch(
+            r"--count=?(\d+)", low
+        )
         if inline_count:
             parsed_count, err = _parse_count_value(inline_count.group(1), max_count=max_count)
             if err:
@@ -216,29 +455,199 @@ def parse_ping_args(
             idx += 1
             continue
 
-        if low in _DNS_FLAGS:
+        if tok == "-d" or low in {"-dns", "--dns"}:
             if idx + 1 >= len(tokens):
                 return None, f"参数 `{tok}` 缺少 DNS 服务器地址，例如：`{tok} 223.5.5.5`。"
-            err = _set_dns(tokens[idx + 1])
+            err = _add_dns(tokens[idx + 1])
             if err:
                 return None, err
             idx += 2
             continue
 
-        # Inline DNS forms: -d=8.8.8.8, -dns=ali, --dns=https://...
         inline_dns = re.match(r"^(?:-d|-dns|--dns)=(.+)$", tok, re.IGNORECASE)
         if inline_dns:
-            err = _set_dns(inline_dns.group(1))
+            err = _add_dns(inline_dns.group(1))
             if err:
                 return None, err
             idx += 1
             continue
 
-        # dig-style shorthand: @8.8.8.8, @ali, @https://dns.alidns.com/dns-query
         if tok.startswith("@") and len(tok) > 1:
-            err = _set_dns(tok[1:])
+            err = _add_dns(tok[1:])
             if err:
                 return None, err
+            idx += 1
+            continue
+
+        # TCP port (-p / --port)
+        if tok == "-p" or low == "--port":
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少端口号，例如：`{tok} 443`。"
+            parsed_port, err = _parse_int_range(
+                tokens[idx + 1], label="TCP 端口", min_val=1, max_val=65535
+            )
+            if err:
+                return None, err
+            port = parsed_port
+            if not mode_explicit:
+                mode = "tcping"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_port = re.fullmatch(r"(?:-p|--port)=?(\d+)", low)
+        if inline_port:
+            parsed_port, err = _parse_int_range(
+                inline_port.group(1), label="TCP 端口", min_val=1, max_val=65535
+            )
+            if err:
+                return None, err
+            port = parsed_port
+            if not mode_explicit:
+                mode = "tcping"
+                mode_explicit = True
+            idx += 1
+            continue
+
+        # MTR max hops (-H / --hops / --max-hops)
+        if tok == "-H" or low in {"--hops", "--max-hops"}:
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少最大跳数，例如：`{tok} 20`。"
+            parsed_hops, err = _parse_int_range(
+                tokens[idx + 1], label="最大跳数", min_val=1, max_val=max_hops_limit
+            )
+            if err:
+                return None, err
+            max_hops = parsed_hops
+            if not mode_explicit:
+                mode = "mtr"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_hops = re.fullmatch(r"(?:-H|--hops|--max-hops)=?(\d+)", tok)
+        if inline_hops:
+            parsed_hops, err = _parse_int_range(
+                inline_hops.group(1), label="最大跳数", min_val=1, max_val=max_hops_limit
+            )
+            if err:
+                return None, err
+            max_hops = parsed_hops
+            if not mode_explicit:
+                mode = "mtr"
+                mode_explicit = True
+            idx += 1
+            continue
+
+        # DNS record type (-t / --type)
+        if tok == "-t" or low == "--type":
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少 DNS 记录类型（支持：A / AAAA / CNAME / MX / TXT / NS / PTR）。"
+            rec_type = tokens[idx + 1].strip().upper()
+            if rec_type not in DNS_RECORD_TYPES:
+                return None, f"不支持的 DNS 记录类型：{rec_type}（支持：A / AAAA / CNAME / MX / TXT / NS / PTR）。"
+            dns_record_type = rec_type
+            if not mode_explicit:
+                mode = "dns"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_type = re.match(r"^(?:-t|--type)=(.+)$", tok, re.IGNORECASE)
+        if inline_type:
+            rec_type = inline_type.group(1).strip().upper()
+            if rec_type not in DNS_RECORD_TYPES:
+                return None, f"不支持的 DNS 记录类型：{rec_type}（支持：A / AAAA / CNAME / MX / TXT / NS / PTR）。"
+            dns_record_type = rec_type
+            if not mode_explicit:
+                mode = "dns"
+                mode_explicit = True
+            idx += 1
+            continue
+
+        # Multi-node locations (-l / --loc / --location)
+        if low in _LOC_FLAGS:
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少节点地区，例如：`{tok} HK,JP,US,DE`。"
+            loc_parts = parse_location_list(tokens[idx + 1])
+            if not loc_parts:
+                return None, "节点地区参数不能为空。"
+            locations.extend(p for p in loc_parts if p not in locations)
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_loc = re.match(r"^(?:-l|--loc|--location|--locations)=(.+)$", tok, re.IGNORECASE)
+        if inline_loc:
+            loc_parts = parse_location_list(inline_loc.group(1))
+            if not loc_parts:
+                return None, "节点地区参数不能为空。"
+            locations.extend(p for p in loc_parts if p not in locations)
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
+            idx += 1
+            continue
+
+        # Multi-node probe count (-N / --nodes / --limit)
+        if tok == "-N" or low in {"--nodes", "--limit"}:
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少节点数量，例如：`{tok} 6`。"
+            parsed_nodes, err = _parse_int_range(
+                tokens[idx + 1], label="节点数量", min_val=1, max_val=max_nodes_limit
+            )
+            if err:
+                return None, err
+            node_count = parsed_nodes
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_nodes = re.fullmatch(r"(?:-N|--nodes|--limit)=?(\d+)", tok)
+        if inline_nodes:
+            parsed_nodes, err = _parse_int_range(
+                inline_nodes.group(1), label="节点数量", min_val=1, max_val=max_nodes_limit
+            )
+            if err:
+                return None, err
+            node_count = parsed_nodes
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
+            idx += 1
+            continue
+
+        # Multi-node API provider (--provider)
+        if low in _PROVIDER_FLAGS:
+            if idx + 1 >= len(tokens):
+                return None, f"参数 `{tok}` 缺少接口名称（支持：auto / globalping / check-host）。"
+            prov = tokens[idx + 1].strip().lower()
+            if prov == "checkhost":
+                prov = "check-host"
+            if prov not in {"auto", "globalping", "check-host"}:
+                return None, f"不支持的多节点 API 接口：{prov}（支持：auto / globalping / check-host）。"
+            api_provider = prov
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
+            idx += 2
+            continue
+
+        inline_prov = re.match(r"^(?:--provider|--api-provider)=(.+)$", tok, re.IGNORECASE)
+        if inline_prov:
+            prov = inline_prov.group(1).strip().lower()
+            if prov == "checkhost":
+                prov = "check-host"
+            if prov not in {"auto", "globalping", "check-host"}:
+                return None, f"不支持的多节点 API 接口：{prov}（支持：auto / globalping / check-host）。"
+            api_provider = prov
+            if not mode_explicit:
+                mode = "multiping"
+                mode_explicit = True
             idx += 1
             continue
 
@@ -246,49 +655,141 @@ def parse_ping_args(
             dns_hint = "、-d <DNS>" if allow_custom_dns else ""
             return (
                 None,
-                f"不支持的参数：{tok}。可用参数：-4（仅 IPv4）、-6（仅 IPv6）、-c <次数>{dns_hint}、--help。",
+                f"不支持的参数：{tok}。可用参数：-4（仅 IPv4）、-6（仅 IPv6）、-c <次数>{dns_hint}、"
+                "mtr / dns / tcp (-p <端口>) / multi (-l <地区> --nodes <数量>)、--help。",
             )
 
         positionals.append(tok)
         idx += 1
 
+    # Validate mode-specific parameter compatibility
+    if mode != "dns":
+        if len(dns_tokens) > 1:
+            return None, "参数冲突：请勿重复指定多个 DNS 服务器。"
+        if dns_tokens and ("," in dns_tokens[0] or "，" in dns_tokens[0]):
+            return None, "参数冲突：仅 DNS 模式支持同时指定多个 DNS（请使用 dns 子命令或 /dns）。"
+    if port is not None and mode != "tcping":
+        return None, f"参数冲突：端口参数 (-p) 仅适用于 TCPing 模式（当前模式：{mode}）。"
+    if max_hops is not None and mode != "mtr":
+        return None, f"参数冲突：最大跳数参数 (--hops) 仅适用于 MTR 模式（当前模式：{mode}）。"
+    if dns_record_type and mode != "dns":
+        return None, f"参数冲突：记录类型参数 (-t) 仅适用于仅 DNS 模式（当前模式：{mode}）。"
+    if (locations or node_count is not None or api_provider) and mode != "multiping":
+        return None, f"参数冲突：多节点参数 (-l / --nodes / --provider) 仅适用于多节点 Ping 模式（当前模式：{mode}）。"
+
     if not positionals:
-        return None, f"请提供要 Ping 的域名或 IP 地址，例如：{cmd} example.com"
+        example_map = {
+            "ping": f"{cmd} example.com",
+            "mtr": f"{cmd} mtr example.com" if default_mode == "ping" else f"{cmd} example.com",
+            "dns": f"{cmd} dns example.com" if default_mode == "ping" else f"{cmd} example.com",
+            "tcping": f"{cmd} tcp example.com 443" if default_mode == "ping" else f"{cmd} example.com 443",
+            "multiping": f"{cmd} multi example.com" if default_mode == "ping" else f"{cmd} example.com",
+        }
+        return None, f"请提供目标域名或 IP 地址，例如：{example_map[mode]}"
 
     raw_target = ""
-    if len(positionals) == 1:
-        raw_target = positionals[0]
-    elif len(positionals) == 2 and count is None:
-        first, second = positionals[0], positionals[1]
-        if second.isdigit() and len(second) <= 4:
-            parsed_count, err = _parse_count_value(second, max_count=max_count)
+    if mode == "tcping":
+        if len(positionals) == 1:
+            raw_target = positionals[0]
+        elif len(positionals) == 2:
+            first, second = positionals[0], positionals[1]
+            _, first_port, _ = extract_host_and_port(first)
+            if port is None and first_port is None and second.isdigit():
+                parsed_port, err = _parse_int_range(
+                    second, label="TCP 端口", min_val=1, max_val=65535
+                )
+                if err:
+                    return None, err
+                port = parsed_port
+                raw_target = first
+            elif count is None and second.isdigit() and len(second) <= 4:
+                parsed_count, err = _parse_count_value(second, max_count=max_count)
+                if err:
+                    return None, err
+                count = parsed_count
+                raw_target = first
+            else:
+                return None, f"参数过多或无法识别：{' '.join(positionals)}。TCPing 用法示例：example.com 443"
+        elif len(positionals) == 3 and port is None and count is None:
+            first, second, third = positionals
+            parsed_port, err = _parse_int_range(second, label="TCP 端口", min_val=1, max_val=65535)
             if err:
                 return None, err
-            count = parsed_count
+            parsed_count, err = _parse_count_value(third, max_count=max_count)
+            if err:
+                return None, err
             raw_target = first
-        elif first.isdigit() and len(first) <= 4:
-            parsed_count, err = _parse_count_value(first, max_count=max_count)
-            if err:
-                return None, err
+            port = parsed_port
             count = parsed_count
-            raw_target = second
         else:
-            return None, f"参数过多或无法识别：{' '.join(positionals)}。请一次仅指定一个目标。"
+            return None, f"参数过多：{' '.join(positionals)}。请一次仅指定一个目标。"
     else:
-        return None, f"参数过多：{' '.join(positionals)}。请一次仅指定一个目标。"
+        if len(positionals) == 1:
+            raw_target = positionals[0]
+        elif len(positionals) == 2 and count is None:
+            first, second = positionals[0], positionals[1]
+            if second.isdigit() and len(second) <= 4:
+                parsed_count, err = _parse_count_value(second, max_count=max_count)
+                if err:
+                    return None, err
+                count = parsed_count
+                raw_target = first
+            elif first.isdigit() and len(first) <= 4:
+                parsed_count, err = _parse_count_value(first, max_count=max_count)
+                if err:
+                    return None, err
+                count = parsed_count
+                raw_target = second
+            else:
+                return None, f"参数过多或无法识别：{' '.join(positionals)}。请一次仅指定一个目标。"
+        else:
+            return None, f"参数过多：{' '.join(positionals)}。请一次仅指定一个目标。"
 
-    host = normalize_target(raw_target)
-    if not host:
-        return None, f"无效的目标地址：{raw_target}"
+    if mode == "tcping":
+        host, embedded_port, port_err = extract_host_and_port(raw_target)
+        if port_err:
+            return None, port_err
+        if not host:
+            return None, f"无效的目标地址：{raw_target}"
+        if embedded_port is not None:
+            if port is not None and port != embedded_port:
+                return None, f"参数冲突：目标地址中指定了端口 {embedded_port}，但 -p 指定了端口 {port}。"
+            port = embedded_port
+    else:
+        host = normalize_target(raw_target)
+        if not host:
+            return None, f"无效的目标地址：{raw_target}"
+
+    count_explicit = count is not None
+    if count is None:
+        if mode == "dns":
+            resolved_count = 1
+        elif mode == "mtr":
+            resolved_count = max(1, min(mtr_default_count, max_count))
+        elif mode == "multiping":
+            resolved_count = min(3, max_count)
+        else:
+            resolved_count = safe_default
+    else:
+        resolved_count = count
 
     return (
         PingRequest(
             raw_target=raw_target,
             host=host,
             ip_version=ip_version,
-            count=count if count is not None else safe_default,
-            dns_override=dns_override,
+            count=resolved_count,
+            dns_override=dns_tokens[0] if dns_tokens else "",
             help_requested=False,
+            mode=mode,
+            port=port,
+            max_hops=max_hops,
+            dns_servers=dns_tokens,
+            dns_record_type=dns_record_type,
+            locations=locations,
+            node_count=node_count,
+            api_provider=api_provider,
+            count_explicit=count_explicit,
         ),
         None,
     )
@@ -303,7 +804,7 @@ def _is_literal_ip(host: str) -> bool:
 
 
 class PingService:
-    """Async orchestrator for DNS resolution, IP security checks, local ping, and geolocation."""
+    """Async orchestrator for local ICMP ping, TCPing, MTR, multi-DNS lookup, and public API multi-node ping."""
 
     def __init__(
         self,
@@ -312,6 +813,104 @@ class PingService:
         self._get_session = session_getter
         self._dns = DnsResolver(session_getter)
         self._geo = GeoLookupService(session_getter)
+        self._multiping = MultiPingService(session_getter)
+
+    async def _resolve_and_guard_target(
+        self,
+        request: PingRequest,
+        *,
+        block_local_ip: bool,
+        extra_blocked_cidrs: list[str],
+        allowed_targets: list[str],
+        default_dns_server: str,
+        dns_timeout: int,
+        geo_proxy: str,
+    ) -> tuple[str, list[str], str, bool, str, str, str]:
+        """Validate DNS spec, check local hostname, resolve target, and validate all resolved IPs.
+
+        Returns (selected_ip, other_ips, dns_label, is_ipv6, status_err, block_reason, error_message).
+        When status_err is empty, resolution & security checks passed.
+        """
+        host = request.host
+        target_is_literal = _is_literal_ip(host)
+
+        is_user_dns = bool(request.dns_override)
+        raw_dns = request.dns_override if is_user_dns else default_dns_server
+        dns_spec, dns_err = parse_dns_spec(raw_dns)
+        if dns_err or dns_spec is None:
+            return "", [], "", False, "error", "", dns_err or "无效的 DNS 服务器配置。"
+
+        if is_user_dns and dns_spec.is_custom:
+            dns_block = await self._dns.validate_user_dns_spec(
+                dns_spec,
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_blocked_cidrs,
+                allowed_targets=allowed_targets,
+            )
+            if dns_block:
+                return "", [], dns_spec.label, False, "blocked", dns_block, dns_block
+
+        dns_label = ""
+        if not target_is_literal and (dns_spec.is_custom or is_user_dns):
+            dns_label = dns_spec.label
+
+        host_block = is_blocked_local_hostname(
+            host,
+            block_local_ip=block_local_ip,
+            allowed_targets=allowed_targets,
+        )
+        if host_block:
+            return (
+                "",
+                [],
+                dns_label,
+                False,
+                "blocked",
+                host_block,
+                f"目标属于禁止探测的本地/内网地址（{host_block}）",
+            )
+
+        resolved_ips, resolve_err = await self.resolve_target(
+            host,
+            ip_version=request.ip_version,
+            dns_spec=dns_spec,
+            timeout_seconds=dns_timeout,
+            proxy=geo_proxy,
+        )
+        if resolve_err or not resolved_ips:
+            return (
+                "",
+                [],
+                dns_label,
+                False,
+                "dns_failed",
+                "",
+                resolve_err or "DNS 解析失败：未找到可用的 IP 记录。",
+            )
+
+        for ip_candidate in resolved_ips:
+            block_reason = classify_blocked_ip(
+                ip_candidate,
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_blocked_cidrs,
+                allowed_targets=allowed_targets,
+                original_host=host,
+            )
+            if block_reason:
+                return (
+                    "",
+                    [],
+                    dns_label,
+                    False,
+                    "blocked",
+                    block_reason,
+                    f"目标解析到禁止探测的本地/内网或受限地址（{block_reason}）",
+                )
+
+        selected_ip = resolved_ips[0]
+        other_ips = resolved_ips[1:5]
+        ip_obj = ipaddress.ip_address(strip_ip_zone(selected_ip))
+        return selected_ip, other_ips, dns_label, ip_obj.version == 6, "", "", ""
 
     async def execute_ping(
         self,
@@ -329,105 +928,30 @@ class PingService:
         default_dns_server: str = "system",
         dns_timeout: int = 4,
     ) -> PingResult:
-        """Resolve target, enforce IP security checks, run local ping, and optionally query IP geo."""
+        """Resolve target, enforce IP security checks, run local ICMP ping, and optionally query IP geo."""
         host = request.host
-        extra_cidrs = extra_blocked_cidrs or []
-        whitelist = allowed_targets or []
-        target_is_literal = _is_literal_ip(host)
-
-        # 1. Resolve & validate DNS server configuration (per-command override beats backend default)
-        is_user_dns = bool(request.dns_override)
-        raw_dns = request.dns_override if is_user_dns else default_dns_server
-        dns_spec, dns_err = parse_dns_spec(raw_dns)
-        if dns_err or dns_spec is None:
-            return PingResult(
-                ok=False,
-                status="error",
-                target=host,
-                error_message=dns_err or "无效的 DNS 服务器配置。",
-            )
-
-        if is_user_dns and dns_spec.is_custom:
-            dns_block = await self._dns.validate_user_dns_spec(
-                dns_spec,
+        selected_ip, other_ips, dns_label, is_ipv6, status_err, block_reason, err_msg = (
+            await self._resolve_and_guard_target(
+                request,
                 block_local_ip=block_local_ip,
-                extra_blocked_cidrs=extra_cidrs,
-                allowed_targets=whitelist,
+                extra_blocked_cidrs=extra_blocked_cidrs or [],
+                allowed_targets=allowed_targets or [],
+                default_dns_server=default_dns_server,
+                dns_timeout=dns_timeout,
+                geo_proxy=geo_proxy,
             )
-            if dns_block:
-                return PingResult(
-                    ok=False,
-                    status="blocked",
-                    target=host,
-                    dns_server=dns_spec.label,
-                    block_reason=dns_block,
-                    error_message=dns_block,
-                )
-
-        # Show DNS label when resolving a domain via custom DNS, or when user explicitly passed -d
-        dns_label = ""
-        if not target_is_literal and (dns_spec.is_custom or is_user_dns):
-            dns_label = dns_spec.label
-
-        # 2. Hostname-level local check before DNS
-        host_block = is_blocked_local_hostname(
-            host,
-            block_local_ip=block_local_ip,
-            allowed_targets=whitelist,
         )
-        if host_block:
+        if status_err:
             return PingResult(
                 ok=False,
-                status="blocked",
+                status=status_err,
                 target=host,
                 dns_server=dns_label,
-                block_reason=host_block,
-                error_message=f"目标属于禁止探测的本地/内网地址（{host_block}）",
+                block_reason=block_reason,
+                error_message=err_msg,
             )
 
-        # 3. Resolve DNS or validate literal IP
-        resolved_ips, resolve_err = await self.resolve_target(
-            host,
-            ip_version=request.ip_version,
-            dns_spec=dns_spec,
-            timeout_seconds=dns_timeout,
-            proxy=geo_proxy,
-        )
-        if resolve_err or not resolved_ips:
-            return PingResult(
-                ok=False,
-                status="dns_failed",
-                target=host,
-                dns_server=dns_label,
-                error_message=resolve_err or "DNS 解析失败：未找到可用的 IP 记录。",
-            )
-
-        # 4. Validate EVERY resolved IP to block DNS rebinding and malicious external DNS responses
-        for ip_candidate in resolved_ips:
-            block_reason = classify_blocked_ip(
-                ip_candidate,
-                block_local_ip=block_local_ip,
-                extra_blocked_cidrs=extra_cidrs,
-                allowed_targets=whitelist,
-                original_host=host,
-            )
-            if block_reason:
-                return PingResult(
-                    ok=False,
-                    status="blocked",
-                    target=host,
-                    dns_server=dns_label,
-                    block_reason=block_reason,
-                    error_message=f"目标解析到禁止探测的本地/内网或受限地址（{block_reason}）",
-                )
-
-        selected_ip = resolved_ips[0]
-        other_ips = resolved_ips[1:5]
-        ip_obj = ipaddress.ip_address(strip_ip_zone(selected_ip))
-        is_ipv6 = ip_obj.version == 6
         ip_version_label = "IPv6" if is_ipv6 else "IPv4"
-
-        # 5. Run local ping and IP geolocation concurrently; cancel geo immediately on fatal ping error
         geo_task: asyncio.Task[tuple[IpGeoInfo | None, bool]] | None = None
         if show_ip_location:
             geo_task = asyncio.create_task(
@@ -488,6 +1012,456 @@ class PingService:
             error_message=str(ping_data.get("error_message") or ""),
         )
 
+    async def execute_tcping(
+        self,
+        request: PingRequest,
+        *,
+        default_tcp_port: int = 80,
+        timeout_seconds: int = 3,
+        block_local_ip: bool = True,
+        extra_blocked_cidrs: list[str] | None = None,
+        allowed_targets: list[str] | None = None,
+        show_ip_location: bool = True,
+        ip_geo_provider: str = "auto",
+        ip_geo_timeout: int = 4,
+        geo_proxy: str = "",
+        default_dns_server: str = "system",
+        dns_timeout: int = 4,
+    ) -> TcpPingResult:
+        """Resolve target, enforce IP security checks, run TCPing handshake probes, and query IP geo."""
+        host = request.host
+        port = request.port if request.port is not None else max(1, min(int(default_tcp_port), 65535))
+
+        selected_ip, other_ips, dns_label, is_ipv6, status_err, block_reason, err_msg = (
+            await self._resolve_and_guard_target(
+                request,
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_blocked_cidrs or [],
+                allowed_targets=allowed_targets or [],
+                default_dns_server=default_dns_server,
+                dns_timeout=dns_timeout,
+                geo_proxy=geo_proxy,
+            )
+        )
+        if status_err:
+            return TcpPingResult(
+                ok=False,
+                status=status_err,
+                target=host,
+                port=port,
+                dns_server=dns_label,
+                block_reason=block_reason,
+                error_message=err_msg,
+            )
+
+        ip_version_label = "IPv6" if is_ipv6 else "IPv4"
+        geo_task: asyncio.Task[tuple[IpGeoInfo | None, bool]] | None = None
+        if show_ip_location:
+            geo_task = asyncio.create_task(
+                self.lookup_ip_location(
+                    selected_ip,
+                    provider=ip_geo_provider,
+                    timeout_seconds=ip_geo_timeout,
+                    proxy=geo_proxy,
+                )
+            )
+
+        try:
+            tcp_data = await self._run_tcp_probe(
+                selected_ip,
+                port=port,
+                count=request.count,
+                timeout_seconds=timeout_seconds,
+            )
+            status = tcp_data.get("status", "error")
+            geo_info: IpGeoInfo | None = None
+            geo_failed = False
+            if geo_task is not None:
+                if status == "error":
+                    geo_task.cancel()
+                    try:
+                        await geo_task
+                    except asyncio.CancelledError:
+                        pass
+                else:
+                    geo_info, geo_failed = await geo_task
+        except BaseException:
+            if geo_task is not None and not geo_task.done():
+                geo_task.cancel()
+            raise
+
+        return TcpPingResult(
+            ok=status in {"ok", "partial_loss"},
+            status=status,
+            target=host,
+            port=port,
+            resolved_ip=selected_ip,
+            ip_version=ip_version_label,
+            dns_server=dns_label,
+            other_ips=other_ips,
+            sent=int(tcp_data.get("sent", 0) or 0),
+            received=int(tcp_data.get("received", 0) or 0),
+            lost=int(tcp_data.get("lost", 0) or 0),
+            loss_pct=float(tcp_data.get("loss_pct", 100.0)),
+            min_ms=tcp_data.get("min_ms"),
+            avg_ms=tcp_data.get("avg_ms"),
+            max_ms=tcp_data.get("max_ms"),
+            mdev_ms=tcp_data.get("mdev_ms"),
+            rtts_ms=list(tcp_data.get("rtts_ms") or []),
+            refused_count=int(tcp_data.get("refused_count", 0) or 0),
+            timeout_count=int(tcp_data.get("timeout_count", 0) or 0),
+            geo=geo_info,
+            geo_failed=geo_failed,
+            error_message=str(tcp_data.get("error_message") or ""),
+        )
+
+    async def execute_dns_lookup(
+        self,
+        request: PingRequest,
+        *,
+        block_local_ip: bool = True,
+        extra_blocked_cidrs: list[str] | None = None,
+        allowed_targets: list[str] | None = None,
+        show_ip_location: bool = True,
+        ip_geo_provider: str = "auto",
+        ip_geo_timeout: int = 4,
+        geo_proxy: str = "",
+        default_dns_servers: list[str] | tuple[str, ...] = DEFAULT_MULTI_DNS_PRESETS,
+        max_dns_servers: int = 8,
+        dns_timeout: int = 4,
+    ) -> DnsLookupResult:
+        """Run DNS-only resolution across one or more DNS servers for 1..N attempts."""
+        host = request.host
+        extra_cidrs = extra_blocked_cidrs or []
+        whitelist = allowed_targets or []
+
+        if _is_literal_ip(host):
+            return DnsLookupResult(
+                ok=False,
+                status="error",
+                target=host,
+                error_message=f"目标 {host} 已是 IP 地址，仅 DNS 模式需要提供域名。",
+            )
+
+        host_block = is_blocked_local_hostname(
+            host,
+            block_local_ip=block_local_ip,
+            allowed_targets=whitelist,
+        )
+        if host_block:
+            return DnsLookupResult(
+                ok=False,
+                status="blocked",
+                target=host,
+                block_reason=host_block,
+                error_message=f"目标属于禁止解析的本地主机名（{host_block}）",
+            )
+
+        is_user_dns = bool(request.dns_servers)
+        raw_servers = list(request.dns_servers) if is_user_dns else list(default_dns_servers or DEFAULT_MULTI_DNS_PRESETS)
+        specs, parse_err = parse_multi_dns_specs(raw_servers, max_servers=max(1, int(max_dns_servers)))
+        if parse_err or not specs:
+            return DnsLookupResult(
+                ok=False,
+                status="error",
+                target=host,
+                error_message=parse_err or "未找到有效的 DNS 服务器配置。",
+            )
+
+        if is_user_dns:
+            for spec in specs:
+                if spec.is_custom:
+                    dns_block = await self._dns.validate_user_dns_spec(
+                        spec,
+                        block_local_ip=block_local_ip,
+                        extra_blocked_cidrs=extra_cidrs,
+                        allowed_targets=whitelist,
+                    )
+                    if dns_block:
+                        return DnsLookupResult(
+                            ok=False,
+                            status="blocked",
+                            target=host,
+                            block_reason=dns_block,
+                            error_message=dns_block,
+                        )
+
+        rec_type = request.dns_record_type.strip().upper()
+        if rec_type:
+            query_type_label = rec_type
+        elif request.ip_version == "v4":
+            query_type_label = "A"
+        elif request.ip_version == "v6":
+            query_type_label = "AAAA"
+        else:
+            query_type_label = "A + AAAA"
+
+        server_results = await self._dns.query_multi_servers(
+            host,
+            dns_specs=specs,
+            ip_version=request.ip_version,
+            record_type=rec_type,
+            attempts=request.count,
+            timeout_seconds=dns_timeout,
+            proxy=geo_proxy,
+        )
+
+        unique_ips: list[str] = []
+        unique_records: list[str] = []
+        answer_sets: list[frozenset[str]] = []
+
+        for sres in server_results:
+            if not sres.ok:
+                continue
+            cur_answers: set[str] = set()
+            for ip in sres.ips:
+                if ip not in unique_ips:
+                    unique_ips.append(ip)
+            for rec in sres.records:
+                if rec_type:
+                    if rec.rtype == rec_type:
+                        cur_answers.add(rec.value)
+                        if rec.value not in unique_records:
+                            unique_records.append(rec.value)
+                elif rec.rtype in {"A", "AAAA"}:
+                    cur_answers.add(rec.value)
+                    if rec.value not in unique_records:
+                        unique_records.append(rec.value)
+            if cur_answers:
+                answer_sets.append(frozenset(cur_answers))
+
+        any_ok = any(s.ok for s in server_results)
+        all_ok = all(s.ok for s in server_results)
+        consistent = len(set(answer_sets)) <= 1 if answer_sets else True
+
+        ip_geos: dict[str, IpGeoInfo] = {}
+        if show_ip_location and unique_ips:
+            public_top = [ip for ip in unique_ips if is_public_routable_ip(ip)][:3]
+            if public_top:
+                geo_pairs = await asyncio.gather(
+                    *(
+                        self.lookup_ip_location(
+                            ip,
+                            provider=ip_geo_provider,
+                            timeout_seconds=ip_geo_timeout,
+                            proxy=geo_proxy,
+                        )
+                        for ip in public_top
+                    )
+                )
+                for ip, (geo_info, _failed) in zip(public_top, geo_pairs, strict=True):
+                    if geo_info is not None:
+                        ip_geos[ip] = geo_info
+
+        status = "ok" if all_ok else ("partial" if any_ok else "dns_failed")
+        return DnsLookupResult(
+            ok=any_ok,
+            status=status,
+            target=host,
+            query_type=query_type_label,
+            attempts_per_server=request.count,
+            server_results=server_results,
+            unique_ips=unique_ips,
+            unique_records=unique_records,
+            consistent=consistent,
+            ip_geos=ip_geos,
+            error_message="" if any_ok else "所有 DNS 服务器均解析失败。",
+        )
+
+    async def execute_mtr(
+        self,
+        request: PingRequest,
+        *,
+        timeout_seconds: int = 2,
+        default_max_hops: int = 20,
+        max_hops_limit: int = 30,
+        hide_private_mtr_hops: bool = True,
+        block_local_ip: bool = True,
+        extra_blocked_cidrs: list[str] | None = None,
+        allowed_targets: list[str] | None = None,
+        show_ip_location: bool = True,
+        ip_geo_provider: str = "auto",
+        ip_geo_timeout: int = 4,
+        geo_proxy: str = "",
+        mtr_backend: MtrBackendMode = "auto",
+        default_dns_server: str = "system",
+        dns_timeout: int = 4,
+    ) -> MtrResult:
+        """Resolve target, enforce IP security checks, run MTR route trace, and query target IP geo."""
+        host = request.host
+        hops_limit = max(1, min(request.max_hops or default_max_hops, max_hops_limit))
+
+        selected_ip, _other_ips, dns_label, is_ipv6, status_err, block_reason, err_msg = (
+            await self._resolve_and_guard_target(
+                request,
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_blocked_cidrs or [],
+                allowed_targets=allowed_targets or [],
+                default_dns_server=default_dns_server,
+                dns_timeout=dns_timeout,
+                geo_proxy=geo_proxy,
+            )
+        )
+        if status_err:
+            return MtrResult(
+                ok=False,
+                status=status_err,
+                target=host,
+                dns_server=dns_label,
+                max_hops=hops_limit,
+                probes_per_hop=request.count,
+                block_reason=block_reason,
+                error_message=err_msg,
+            )
+
+        ip_version_label = "IPv6" if is_ipv6 else "IPv4"
+        geo_task: asyncio.Task[tuple[IpGeoInfo | None, bool]] | None = None
+        if show_ip_location:
+            geo_task = asyncio.create_task(
+                self.lookup_ip_location(
+                    selected_ip,
+                    provider=ip_geo_provider,
+                    timeout_seconds=ip_geo_timeout,
+                    proxy=geo_proxy,
+                )
+            )
+
+        try:
+            mtr_data = await self._run_mtr_probe(
+                selected_ip,
+                is_ipv6=is_ipv6,
+                max_hops=hops_limit,
+                count=request.count,
+                timeout_seconds=timeout_seconds,
+                mtr_backend=mtr_backend,
+            )
+            status = str(mtr_data.get("status") or "error")
+            geo_info: IpGeoInfo | None = None
+            geo_failed = False
+            if geo_task is not None:
+                if status in {"permission_denied", "tool_missing", "error"}:
+                    geo_task.cancel()
+                    try:
+                        await geo_task
+                    except asyncio.CancelledError:
+                        pass
+                else:
+                    geo_info, geo_failed = await geo_task
+        except BaseException:
+            if geo_task is not None and not geo_task.done():
+                geo_task.cancel()
+            raise
+
+        raw_hops: list[MtrHop] = list(mtr_data.get("hops") or [])
+        safe_hops = mask_private_hops(
+            raw_hops,
+            target_ip=selected_ip,
+            hide_private_hops=bool(block_local_ip and hide_private_mtr_hops),
+        )
+
+        return MtrResult(
+            ok=status in {"ok", "partial"},
+            status=status,
+            target=host,
+            resolved_ip=selected_ip,
+            ip_version=ip_version_label,
+            dns_server=dns_label,
+            backend=str(mtr_data.get("backend") or ""),
+            max_hops=hops_limit,
+            probes_per_hop=request.count,
+            reached_target=bool(mtr_data.get("reached_target", False)),
+            hops=safe_hops,
+            geo=geo_info,
+            geo_failed=geo_failed,
+            error_message=str(mtr_data.get("error_message") or ""),
+        )
+
+    async def execute_multiping(
+        self,
+        request: PingRequest,
+        *,
+        multiping_provider: MultiPingProviderMode = "auto",
+        default_nodes: int = 6,
+        max_nodes: int = 12,
+        default_locations: list[str] | tuple[str, ...] = DEFAULT_MULTIPING_LOCATIONS,
+        multiping_timeout: int = 20,
+        block_local_ip: bool = True,
+        extra_blocked_cidrs: list[str] | None = None,
+        allowed_targets: list[str] | None = None,
+        geo_proxy: str = "",
+        globalping_token: str = "",
+    ) -> MultiPingResult:
+        """Validate target locally, then run distributed Ping via public multi-node APIs."""
+        host = request.host
+        extra_cidrs = extra_blocked_cidrs or []
+        whitelist = allowed_targets or []
+
+        host_block = is_blocked_local_hostname(
+            host,
+            block_local_ip=block_local_ip,
+            allowed_targets=whitelist,
+        )
+        if host_block:
+            return MultiPingResult(
+                ok=False,
+                status="blocked",
+                target=host,
+                block_reason=host_block,
+                error_message=f"目标属于禁止探测的本地/内网主机名（{host_block}）",
+            )
+
+        if _is_literal_ip(host):
+            ip_obj = ipaddress.ip_address(strip_ip_zone(host))
+            if request.ip_version == "v4" and ip_obj.version != 4:
+                return MultiPingResult(
+                    ok=False,
+                    status="error",
+                    target=host,
+                    error_message=f"目标 {host} 是 IPv6 地址，无法使用仅 IPv4 (-4) 模式。",
+                )
+            if request.ip_version == "v6" and ip_obj.version != 6:
+                return MultiPingResult(
+                    ok=False,
+                    status="error",
+                    target=host,
+                    error_message=f"目标 {host} 是 IPv4 地址，无法使用仅 IPv6 (-6) 模式。",
+                )
+            block_reason = classify_blocked_ip(
+                str(ip_obj),
+                block_local_ip=block_local_ip,
+                extra_blocked_cidrs=extra_cidrs,
+                allowed_targets=whitelist,
+                original_host=host,
+            )
+            if block_reason:
+                return MultiPingResult(
+                    ok=False,
+                    status="blocked",
+                    target=host,
+                    block_reason=block_reason,
+                    error_message=f"目标属于禁止探测的本地/内网或受限地址（{block_reason}）",
+                )
+
+        provider: MultiPingProviderMode = (
+            request.api_provider  # type: ignore[assignment]
+            if request.api_provider in {"auto", "globalping", "check-host"}
+            else multiping_provider
+        )
+        node_limit = max(1, min(request.node_count or default_nodes, max_nodes))
+        locs = list(request.locations) if request.locations else list(default_locations or [])
+
+        return await self._multiping.execute(
+            host,
+            provider=provider,
+            ip_version=request.ip_version,
+            packets=min(request.count, 5),
+            node_count=node_limit,
+            locations=locs,
+            timeout_seconds=multiping_timeout,
+            proxy=geo_proxy,
+            globalping_token=globalping_token,
+        )
+
     async def resolve_target(
         self,
         host: str,
@@ -534,6 +1508,40 @@ class PingService:
             is_ipv6=is_ipv6,
             count=count,
             timeout_seconds=timeout_seconds,
+        )
+
+    async def _run_tcp_probe(
+        self,
+        ip_str: str,
+        *,
+        port: int,
+        count: int,
+        timeout_seconds: int,
+    ) -> dict[str, Any]:
+        return await run_tcp_probe(
+            ip_str,
+            port=port,
+            count=count,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def _run_mtr_probe(
+        self,
+        ip_str: str,
+        *,
+        is_ipv6: bool,
+        max_hops: int,
+        count: int,
+        timeout_seconds: int,
+        mtr_backend: MtrBackendMode = "auto",
+    ) -> dict[str, Any]:
+        return await run_mtr_probe(
+            ip_str,
+            is_ipv6=is_ipv6,
+            max_hops=max_hops,
+            count=count,
+            timeout_seconds=timeout_seconds,
+            mtr_backend=mtr_backend,
         )
 
     async def _run_ping_probe(

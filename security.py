@@ -84,6 +84,64 @@ def normalize_target(raw: str) -> str:
     return _validate_host_token(raw_stripped)
 
 
+def extract_host_and_port(raw: str) -> tuple[str, int | None, str | None]:
+    """Extract (host, port, error) from host, host:port, [ipv6]:port, or URL input."""
+    raw_stripped = raw.strip().strip("\"'`<>")
+    if not raw_stripped:
+        return "", None, None
+
+    extracted_port: int | None = None
+
+    if raw_stripped.startswith("["):
+        end_idx = raw_stripped.find("]")
+        if end_idx > 1:
+            candidate = raw_stripped[1:end_idx].strip()
+            tail = raw_stripped[end_idx + 1 :].split("/", 1)[0].strip()
+            if tail:
+                if not tail.startswith(":") or not tail[1:].isdigit():
+                    return "", None, f"无效的端口格式：{raw}"
+                port_val = int(tail[1:])
+                if not (1 <= port_val <= 65535):
+                    return "", None, f"端口号超出有效范围 (1 ~ 65535)：{port_val}"
+                extracted_port = port_val
+            return _validate_host_token(candidate), extracted_port, None
+
+    if "://" in raw_stripped:
+        try:
+            parsed = urlsplit(raw_stripped)
+            if not parsed.hostname:
+                return "", None, None
+            port_val = parsed.port
+            if port_val is not None:
+                if not (1 <= port_val <= 65535):
+                    return "", None, f"端口号超出有效范围 (1 ~ 65535)：{port_val}"
+                extracted_port = port_val
+            else:
+                scheme = (parsed.scheme or "").lower()
+                if scheme == "https":
+                    extracted_port = 443
+                elif scheme == "http":
+                    extracted_port = 80
+            return _validate_host_token(parsed.hostname), extracted_port, None
+        except ValueError:
+            return "", None, f"无效的地址或端口：{raw}"
+
+    if "/" in raw_stripped:
+        head = raw_stripped.split("/", 1)[0]
+        if ":" not in head or head.count(":") == 1:
+            raw_stripped = head
+
+    if raw_stripped.count(":") == 1:
+        host_part, port_part = raw_stripped.rsplit(":", 1)
+        if host_part and port_part.isdigit():
+            port_val = int(port_part)
+            if not (1 <= port_val <= 65535):
+                return "", None, f"端口号超出有效范围 (1 ~ 65535)：{port_val}"
+            return _validate_host_token(host_part), port_val, None
+
+    return _validate_host_token(raw_stripped), None, None
+
+
 def _validate_host_token(token: str) -> str:
     """Verify host token has no control chars, shell metacharacters, or leading dashes."""
     host = token.strip().strip("[]")

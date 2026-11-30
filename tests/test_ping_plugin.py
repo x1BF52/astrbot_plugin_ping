@@ -908,6 +908,530 @@ class TestMockAstrBotPluginIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Ping 已拦截", outputs[0].text)
         await plugin.terminate()
 
+    async def test_shortcut_commands_and_subcommands_in_plugin(self):
+        plugin = self.main_mod.PingPlugin(
+            self.FakeContext(),
+            config={
+                "trigger_commands": ["/ping"],
+                "mtr_commands": ["/mtr"],
+                "dns_commands": ["/dns"],
+                "tcping_commands": ["/tcping", "!tcp"],
+                "multiping_commands": [],  # Explicitly disabled standalone /mping
+                "output_markdown": False,
+                "block_local_ip": True,
+                "show_ip_location": False,
+            },
+        )
+        wake_filter = self.main_mod._DynamicWakeFilter()
+
+        # Disabled /mping standalone should not trigger
+        evt_mp = self.FakeEvent("mping example.com", raw="/mping example.com")
+        mp_outputs = [r async for r in plugin.multiping_command(evt_mp, "example.com")]
+        self.assertEqual(mp_outputs, [])
+
+        # /ping multi localhost SHOULD trigger and be blocked locally
+        evt_sub_mp = self.FakeEvent("ping multi localhost", raw="/ping multi localhost")
+        sub_outputs = [r async for r in plugin.ping_command(evt_sub_mp, "multi localhost")]
+        self.assertEqual(len(sub_outputs), 1)
+        self.assertIn("多节点 Ping 已拦截", sub_outputs[0].text)
+
+        # Custom !tcp shortcut via _DynamicWakeFilter
+        evt_tcp = self.FakeEvent("!tcp 127.0.0.1:443", raw="!tcp 127.0.0.1:443", is_wake=False)
+        self.assertTrue(wake_filter.filter(evt_tcp, {"wake_prefix": ["/"]}))
+        tcp_outputs = [r async for r in plugin.custom_wake_ping(evt_tcp)]
+        self.assertEqual(len(tcp_outputs), 1)
+        self.assertIn("TCPing 已拦截", tcp_outputs[0].text)
+
+        # /mtr help output
+        evt_mtr = self.FakeEvent("mtr", raw="/mtr")
+        mtr_help = [r async for r in plugin.mtr_command(evt_mtr, "")]
+        self.assertEqual(len(mtr_help), 1)
+        self.assertIn("MTR 路由追踪用法", mtr_help[0].text)
+
+        # /dns blocks localhost
+        evt_dns = self.FakeEvent("dns localhost", raw="/dns localhost")
+        dns_out = [r async for r in plugin.dns_command(evt_dns, "localhost")]
+        self.assertEqual(len(dns_out), 1)
+        self.assertIn("DNS 解析已拦截", dns_out[0].text)
+
+        await plugin.terminate()
+
+
+class TestNewModesArgParsing(unittest.TestCase):
+    def test_extract_host_and_port_variants(self):
+        self.assertEqual(ping_service.extract_host_and_port("example.com:443"), ("example.com", 443, None))
+        self.assertEqual(
+            ping_service.extract_host_and_port("[2606:4700:4700::1111]:8443"),
+            ("2606:4700:4700::1111", 8443, None),
+        )
+        self.assertEqual(ping_service.extract_host_and_port("https://example.com/a"), ("example.com", 443, None))
+        self.assertEqual(ping_service.extract_host_and_port("http://example.com/a"), ("example.com", 80, None))
+        _, _, err = ping_service.extract_host_and_port("example.com:99999")
+        self.assertIsNotNone(err)
+
+    def test_parse_mtr_dns_tcping_multiping_args(self):
+        # MTR
+        req, err = ping_service.parse_ping_args("mtr -H 15 -c 3 -4 1.1.1.1")
+        self.assertIsNone(err)
+        assert req is not None
+        self.assertEqual(req.mode, "mtr")
+        self.assertEqual(req.max_hops, 15)
+        self.assertEqual(req.count, 3)
+        self.assertEqual(req.ip_version, "v4")
+        self.assertEqual(req.host, "1.1.1.1")
+
+        # DNS-only with multiple DNS servers & attempts & record type
+        req, err = ping_service.parse_ping_args("dns -c 3 -d ali,cf @8.8.8.8 -t mx example.com")
+        self.assertIsNone(err)
+        assert req is not None
+        self.assertEqual(req.mode, "dns")
+        self.assertEqual(req.count, 3)
+        self.assertEqual(req.dns_servers, ["ali,cf", "8.8.8.8"])
+        self.assertEqual(req.dns_record_type, "MX")
+        self.assertEqual(req.host, "example.com")
+
+        # TCPing positional port & count, plus inline port
+        req, err = ping_service.parse_ping_args("tcp github.com 443 5")
+        self.assertIsNone(err)
+        assert req is not None
+        self.assertEqual(req.mode, "tcping")
+        self.assertEqual(req.host, "github.com")
+        self.assertEqual(req.port, 443)
+        self.assertEqual(req.count, 5)
+
+        req, err = ping_service.parse_ping_args("-p 8443 example.com")
+        self.assertIsNone(err)
+        assert req is not None
+        self.assertEqual(req.mode, "tcping")
+        self.assertEqual(req.port, 8443)
+
+        # Port conflict
+        req, err = ping_service.parse_ping_args("tcp -p 80 example.com:443")
+        self.assertIsNone(req)
+        self.assertIn("参数冲突", err or "")
+
+        # Multi-node API Ping
+        req, err = ping_service.parse_ping_args("multi -l HK,JP,US --nodes 6 --provider check-host cloudflare.com")
+        self.assertIsNone(err)
+        assert req is not None
+        self.assertEqual(req.mode, "multiping")
+        self.assertEqual(req.locations, ["HK", "JP", "US"])
+        self.assertEqual(req.node_count, 6)
+        self.assertEqual(req.api_provider, "check-host")
+        self.assertEqual(req.host, "cloudflare.com")
+
+        # Case-sensitive short flags: -N (nodes) vs -n (count), -D (dns-only) vs -d (dns), -T (tcp) vs -t (type), -H (hops) vs -h (help)
+        req_n, err = ping_service.parse_ping_args("-g -N 5 example.com")
+        self.assertIsNone(err)
+        assert req_n is not None
+        self.assertEqual(req_n.mode, "multiping")
+        self.assertEqual(req_n.node_count, 5)
+
+        req_d, err = ping_service.parse_ping_args("-D -d ali,cf example.com")
+        self.assertIsNone(err)
+        assert req_d is not None
+        self.assertEqual(req_d.mode, "dns")
+        self.assertEqual(req_d.dns_servers, ["ali,cf"])
+
+        req_t, err = ping_service.parse_ping_args("-T example.com:443")
+        self.assertIsNone(err)
+        assert req_t is not None
+        self.assertEqual(req_t.mode, "tcping")
+        self.assertEqual(req_t.port, 443)
+
+        req_h, err = ping_service.parse_ping_args("-h")
+        self.assertIsNone(err)
+        assert req_h is not None
+        self.assertTrue(req_h.help_requested)
+
+
+class TestTcpPingProbeAndFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_run_tcp_probe_success_and_refused(self):
+        class _DummyWriter:
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                return None
+
+        with patch(
+            "asyncio.open_connection",
+            AsyncMock(return_value=(object(), _DummyWriter())),
+        ):
+            res = await ping_service.run_tcp_probe(
+                "1.1.1.1",
+                port=443,
+                count=2,
+                timeout_seconds=2,
+                interval_seconds=0.0,
+            )
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["received"], 2)
+        self.assertEqual(res["loss_pct"], 0.0)
+        self.assertIsNotNone(res["avg_ms"])
+
+        with patch("asyncio.open_connection", AsyncMock(side_effect=ConnectionRefusedError())):
+            res_ref = await ping_service.run_tcp_probe(
+                "1.1.1.1",
+                port=81,
+                count=2,
+                timeout_seconds=1,
+                interval_seconds=0.0,
+            )
+        self.assertEqual(res_ref["status"], "refused")
+        self.assertEqual(res_ref["refused_count"], 2)
+        self.assertIn("拒绝", res_ref["error_message"])
+
+    async def test_execute_tcping_and_formatting(self):
+        service = ping_service.PingService(AsyncMock())
+        req = ping_service.PingRequest(
+            raw_target="example.com:443",
+            host="example.com",
+            mode="tcping",
+            port=443,
+            count=3,
+        )
+        fake_tcp = {
+            "status": "ok",
+            "port": 443,
+            "sent": 3,
+            "received": 3,
+            "lost": 0,
+            "loss_pct": 0.0,
+            "min_ms": 15.1,
+            "avg_ms": 16.4,
+            "max_ms": 18.0,
+            "rtts_ms": [15.1, 16.1, 18.0],
+            "refused_count": 0,
+            "timeout_count": 0,
+            "error_message": "",
+        }
+        with (
+            patch.object(service, "resolve_target", AsyncMock(return_value=(["93.184.216.34"], None))),
+            patch.object(service, "_run_tcp_probe", AsyncMock(return_value=fake_tcp)),
+        ):
+            res = await service.execute_tcping(req, show_ip_location=False)
+        self.assertTrue(res.ok)
+        plain = ping_service.format_tcping_result(res, use_markdown=False, show_ip_location=False, show_per_packet_rtt=True)
+        md = ping_service.format_tcping_result(res, use_markdown=True, show_ip_location=False)
+        self.assertIn("TCPing 结果：example.com:443", plain)
+        self.assertIn("握手延迟", plain)
+        self.assertIn("逐次延迟", plain)
+        self.assertIn("**TCPing 结果**：`example.com:443`", md)
+
+
+class TestDnsOnlyMultiServerMode(unittest.IsolatedAsyncioTestCase):
+    def test_parse_dns_response_detailed_cname_a_mx_txt(self):
+        import ipaddress
+        import struct
+
+        txid, query = ping_service.build_dns_query("www.example.com", 1, txid=0x1234)
+        q_sec = query[12:]
+        # Answer 1: CNAME -> target.example.com (encoded inline)
+        cname_rdata = b"\x06target\x07example\x03com\x00"
+        ans1 = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 600, len(cname_rdata)) + cname_rdata
+        # Answer 2: A -> 93.184.216.34
+        ans2 = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4) + ipaddress.IPv4Address("93.184.216.34").packed
+        header = struct.pack("!HHHHHH", txid, 0x8180, 1, 2, 0, 0)
+        recs, rcode, tc = ping_service.parse_dns_response_detailed(
+            header + q_sec + ans1 + ans2,
+            expected_txid=txid,
+            accept_qtypes={1, 5},
+        )
+        self.assertEqual(rcode, 0)
+        self.assertFalse(tc)
+        self.assertEqual([(r.rtype, r.value, r.ttl) for r in recs], [
+            ("CNAME", "target.example.com", 600),
+            ("A", "93.184.216.34", 300),
+        ])
+
+        # TXT record
+        txid2, q_txt = ping_service.build_dns_query("example.com", 16, txid=0x2222)
+        txt_bytes = b"v=spf1 -all"
+        txt_rdata = bytes([len(txt_bytes)]) + txt_bytes
+        ans_txt = b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 120, len(txt_rdata)) + txt_rdata
+        hdr2 = struct.pack("!HHHHHH", txid2, 0x8180, 1, 1, 0, 0)
+        recs2, _, _ = ping_service.parse_dns_response_detailed(
+            hdr2 + q_txt[12:] + ans_txt,
+            expected_txid=txid2,
+            accept_qtypes={16},
+        )
+        self.assertEqual(recs2[0].rtype, "TXT")
+        self.assertEqual(recs2[0].value, "v=spf1 -all")
+
+    def test_parse_multi_dns_specs_expansion_and_limit(self):
+        specs, err = ping_service.parse_multi_dns_specs(["ali,cf", "ali", "8.8.8.8"], max_servers=8)
+        self.assertIsNone(err)
+        self.assertEqual(len(specs), 3)
+
+        specs_all, err = ping_service.parse_multi_dns_specs(["all"], max_servers=8)
+        self.assertIsNone(err)
+        self.assertEqual(len(specs_all), len(ping_service.ALL_MULTI_DNS_PRESETS))
+
+        _, err_over = ping_service.parse_multi_dns_specs(["all"], max_servers=3)
+        self.assertIsNotNone(err_over)
+        self.assertIn("最多", err_over or "")
+
+    async def test_execute_dns_lookup_multi_server_and_ssrf_guard(self):
+        service = ping_service.PingService(AsyncMock())
+
+        # SSRF guard: user passing private DNS in dns-only mode must be blocked
+        req_ssrf = ping_service.PingRequest(
+            raw_target="example.com",
+            host="example.com",
+            mode="dns",
+            dns_servers=["ali", "192.168.1.1"],
+            count=2,
+        )
+        res_blk = await service.execute_dns_lookup(req_ssrf, block_local_ip=True, show_ip_location=False)
+        self.assertEqual(res_blk.status, "blocked")
+
+        # Multi-server with GeoDNS difference
+        fake_results = [
+            ping_service.DnsServerQueryResult(
+                server_label="阿里 DNS (223.5.5.5)",
+                ok=True,
+                attempts=2,
+                successes=2,
+                records=[ping_service.DnsRecord(rtype="A", value="1.1.1.1", ttl=300)],
+                ips=["1.1.1.1"],
+                min_ms=10.0,
+                avg_ms=12.0,
+                max_ms=14.0,
+                rtts_ms=[10.0, 14.0],
+            ),
+            ping_service.DnsServerQueryResult(
+                server_label="Cloudflare (1.1.1.1)",
+                ok=True,
+                attempts=2,
+                successes=2,
+                records=[ping_service.DnsRecord(rtype="A", value="1.0.0.1", ttl=280)],
+                ips=["1.0.0.1"],
+                min_ms=25.0,
+                avg_ms=27.0,
+                max_ms=29.0,
+                rtts_ms=[25.0, 29.0],
+                result_varied=True,
+            ),
+        ]
+        req_ok = ping_service.PingRequest(
+            raw_target="example.com",
+            host="example.com",
+            mode="dns",
+            dns_servers=["ali,cf"],
+            count=2,
+        )
+        with patch.object(service._dns, "query_multi_servers", AsyncMock(return_value=fake_results)):
+            res = await service.execute_dns_lookup(req_ok, show_ip_location=False)
+        self.assertTrue(res.ok)
+        self.assertFalse(res.consistent)
+        self.assertEqual(res.unique_ips, ["1.1.1.1", "1.0.0.1"])
+        plain = ping_service.format_dns_result(res, use_markdown=False, show_ip_location=False)
+        md = ping_service.format_dns_result(res, use_markdown=True, show_ip_location=False)
+        self.assertIn("DNS 解析结果：example.com", plain)
+        self.assertIn("存在差异", plain)
+        self.assertIn("多次解析结果有变化", plain)
+        self.assertIn("**DNS 解析结果**：`example.com`", md)
+
+
+class TestMtrRouteTracing(unittest.IsolatedAsyncioTestCase):
+    def test_parse_mtr_icmp_v4_and_v6_packets(self):
+        import socket
+        import struct
+
+        ident = 0x5678
+        seq = (3 << 8) | 1
+        orig_echo_v4 = ping_service.build_icmp_echo_packet(is_ipv6=False, ident=ident, seq=seq, payload=b"AMTR1234")
+        # Build synthetic IPv4 Time Exceeded containing original IPv4 header + original ICMP echo
+        inner_ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(orig_echo_v4), 0, 0, 1, socket.IPPROTO_ICMP, 0, b"\x0a\x00\x00\x01", b"\x01\x01\x01\x01")
+        icmp_te = struct.pack("!BBHI", 11, 0, 0, 0) + inner_ip + orig_echo_v4
+        outer_ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp_te), 0, 0, 64, socket.IPPROTO_ICMP, 0, b"\x08\x08\x08\x08", b"\x0a\x00\x00\x01")
+        kind, parsed_seq = ping_service.parse_mtr_icmp_packet(outer_ip + icmp_te, is_ipv6=False, expect_ident=ident)
+        self.assertEqual(kind, "time_exceeded")
+        self.assertEqual(parsed_seq, seq)
+
+        # Build synthetic IPv6 Time Exceeded containing original 40-byte IPv6 header + ICMPv6 echo
+        orig_echo_v6 = ping_service.build_icmp_echo_packet(is_ipv6=True, ident=ident, seq=seq, payload=b"AMTR1234")
+        inner_v6 = struct.pack("!IHBB16s16s", 0x60000000, len(orig_echo_v6), socket.IPPROTO_ICMPV6, 1, b"\x00" * 16, b"\x00" * 16)
+        icmpv6_te = struct.pack("!BBHI", 3, 0, 0, 0) + inner_v6 + orig_echo_v6
+        kind6, parsed_seq6 = ping_service.parse_mtr_icmp_packet(icmpv6_te, is_ipv6=True, expect_ident=ident)
+        self.assertEqual(kind6, "time_exceeded")
+        self.assertEqual(parsed_seq6, seq)
+
+    def test_parse_mtr_report_json_and_tracert_and_private_mask(self):
+        mtr_text = """
+Start: 2026-11-30T19:00:00+0800
+HOST: box                        Loss%   Snt   Last   Avg  Best  Wrst StDev
+  1.|-- 192.168.1.1               0.0%     3    0.5   0.6   0.4   0.8   0.1
+  2.|-- ???                      100.0     3    0.0   0.0   0.0   0.0   0.0
+  3.|-- 1.1.1.1                   0.0%     3   12.3  12.1  11.8  12.5   0.3
+"""
+        parsed = ping_service.parse_mtr_report_output(mtr_text, target_ip="1.1.1.1")
+        self.assertEqual(parsed["status"], "ok")
+        self.assertTrue(parsed["reached_target"])
+        self.assertEqual(len(parsed["hops"]), 3)
+        self.assertEqual(parsed["hops"][1].ip, "")
+
+        masked = ping_service.mask_private_hops(parsed["hops"], target_ip="1.1.1.1", hide_private_hops=True)
+        self.assertEqual(masked[0].ip, "<内网跳点>")
+        self.assertTrue(masked[0].masked)
+        self.assertEqual(masked[2].ip, "1.1.1.1")
+
+        win_tracert = """
+通过最多 20 个跃点跟踪到 1.1.1.1 的路由:
+
+  1    <1 ms    <1 ms    <1 ms  192.168.1.1
+  2     *        *        *     请求超时。
+  3    12 ms    11 ms    13 ms  1.1.1.1
+"""
+        tr = ping_service.parse_tracert_output(win_tracert, target_ip="1.1.1.1", probes_per_hop=3)
+        self.assertEqual(tr["status"], "ok")
+        self.assertTrue(tr["reached_target"])
+        self.assertEqual(len(tr["hops"]), 3)
+        self.assertAlmostEqual(tr["hops"][2].avg_ms, 12.0)
+
+    async def test_execute_mtr_and_formatting(self):
+        service = ping_service.PingService(AsyncMock())
+        req = ping_service.PingRequest(raw_target="1.1.1.1", host="1.1.1.1", mode="mtr", count=3, max_hops=15)
+        fake_mtr = {
+            "status": "ok",
+            "backend": "builtin",
+            "reached_target": True,
+            "hops": [
+                ping_service.MtrHop(hop=1, ip="192.168.1.1", sent=3, received=3, loss_pct=0.0, avg_ms=0.8, best_ms=0.6, worst_ms=1.0),
+                ping_service.MtrHop(hop=2, ip="1.1.1.1", sent=3, received=3, loss_pct=0.0, avg_ms=12.4, best_ms=11.9, worst_ms=13.1),
+            ],
+            "error_message": "",
+        }
+        with patch.object(service, "_run_mtr_probe", AsyncMock(return_value=fake_mtr)):
+            res = await service.execute_mtr(req, show_ip_location=False, block_local_ip=True, hide_private_mtr_hops=True)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.hops[0].ip, "<内网跳点>")
+        plain = ping_service.format_mtr_result(res, use_markdown=False, show_ip_location=False)
+        md = ping_service.format_mtr_result(res, use_markdown=True, show_ip_location=False)
+        self.assertIn("MTR 路由追踪结果：1.1.1.1", plain)
+        self.assertIn("<内网跳点>", plain)
+        self.assertIn("```text", md)
+
+
+class TestMultiNodePublicApiPing(unittest.IsolatedAsyncioTestCase):
+    async def test_globalping_success_and_checkhost_fallback(self):
+        class _FakeMultiSession:
+            def __init__(self, post_resps, get_resps):
+                self._posts = list(post_resps)
+                self._gets = list(get_resps)
+
+            def post(self, url, **kwargs):
+                return self._posts.pop(0)
+
+            def get(self, url, **kwargs):
+                return self._gets.pop(0)
+
+        # 1. Globalping happy path
+        gp_post = _FakeHttpResponse(202, {"id": "meas_123"})
+        gp_get = _FakeHttpResponse(
+            200,
+            {
+                "id": "meas_123",
+                "status": "finished",
+                "results": [
+                    {
+                        "probe": {"country": "JP", "city": "Tokyo", "network": "Linode", "asn": 63949},
+                        "result": {
+                            "status": "finished",
+                            "resolvedAddress": "1.1.1.1",
+                            "stats": {"min": 4.1, "avg": 5.2, "max": 6.3, "total": 3, "rcv": 3, "loss": 0},
+                        },
+                    },
+                    {
+                        "probe": {"country": "US", "city": "Chicago", "network": "DigitalOcean", "asn": 14061},
+                        "result": {
+                            "status": "finished",
+                            "resolvedAddress": "1.1.1.1",
+                            "stats": {"min": 18.0, "avg": 20.5, "max": 22.0, "total": 3, "rcv": 3, "loss": 0},
+                        },
+                    },
+                ],
+            },
+        )
+        sess1 = _FakeMultiSession([gp_post], [gp_get])
+
+        async def _get_sess1():
+            return sess1
+
+        svc1 = ping_service.PingService(_get_sess1)
+        req1 = ping_service.PingRequest(
+            raw_target="cloudflare.com",
+            host="cloudflare.com",
+            mode="multiping",
+            locations=["JP", "US"],
+            node_count=2,
+            count=3,
+        )
+        with patch("asyncio.sleep", AsyncMock()):
+            res1 = await svc1.execute_multiping(req1)
+        self.assertTrue(res1.ok)
+        self.assertEqual(res1.provider, "globalping")
+        self.assertEqual(len(res1.nodes), 2)
+        self.assertEqual(res1.nodes[0].country, "JP")  # sorted fastest first
+
+        plain = ping_service.format_multiping_result(res1, use_markdown=False)
+        md = ping_service.format_multiping_result(res1, use_markdown=True)
+        self.assertIn("多节点 Ping 结果：cloudflare.com", plain)
+        self.assertIn("日本·Tokyo", plain)
+        self.assertIn("**多节点 Ping 结果**：`cloudflare.com`", md)
+
+        # 2. Globalping 429 triggers automatic fallback to Check-Host.net
+        gp_429 = _FakeHttpResponse(429, {"error": {"message": "Rate limit"}})
+        ch_init = _FakeHttpResponse(
+            200,
+            {
+                "ok": 1,
+                "request_id": "req_abc",
+                "permanent_link": "https://check-host.net/check-report/req_abc",
+                "nodes": {
+                    "de1.node.check-host.net": ["de", "Germany", "Frankfurt", "1.2.3.4", "AS24940"],
+                },
+            },
+        )
+        ch_res = _FakeHttpResponse(
+            200,
+            {
+                "de1.node.check-host.net": [
+                    [
+                        ["OK", 0.012, "93.184.216.34"],
+                        ["OK", 0.014, "93.184.216.34"],
+                        ["TIMEOUT", 3.0],
+                    ]
+                ]
+            },
+        )
+        sess2 = _FakeMultiSession([gp_429], [ch_init, ch_res])
+
+        async def _get_sess2():
+            return sess2
+
+        svc2 = ping_service.PingService(_get_sess2)
+        with patch("asyncio.sleep", AsyncMock()):
+            res2 = await svc2.execute_multiping(req1, multiping_provider="auto")
+        self.assertTrue(res2.ok)
+        self.assertEqual(res2.provider, "check-host")
+        self.assertEqual(res2.nodes[0].location, "德国·Frankfurt")
+        self.assertAlmostEqual(res2.nodes[0].avg_ms, 13.0)
+        self.assertIn("check-host.net", res2.report_url)
+
+    async def test_multiping_blocks_local_ip_and_schema_json_is_valid(self):
+        import json
+
+        svc = ping_service.PingService(AsyncMock())
+        req_local = ping_service.PingRequest(raw_target="192.168.1.1", host="192.168.1.1", mode="multiping")
+        res_blk = await svc.execute_multiping(req_local, block_local_ip=True)
+        self.assertEqual(res_blk.status, "blocked")
+
+        schema_data = json.loads((PLUGIN_ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+        for key in ("trigger_commands", "mtr_commands", "dns_commands", "tcping_commands", "multiping_commands", "multiping_provider"):
+            self.assertIn(key, schema_data)
+
 
 if __name__ == "__main__":
     unittest.main()

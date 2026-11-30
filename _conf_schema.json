@@ -1,12 +1,45 @@
 {
   "trigger_commands": {
-    "description": "触发指令列表",
+    "description": "主触发指令列表",
     "type": "list",
     "default": [
       "/ping"
     ],
     "obvious_hint": true,
-    "hint": "默认使用 /ping 触发，可自由修改、替换或添加多个触发词（例如 /p、/测速、!ping）。带符号前缀的触发词将直接匹配消息开头；不带符号的词将配合 AstrBot 全局唤醒前缀使用。"
+    "hint": "默认使用 /ping 触发（支持 mtr / dns / tcp / multi 子命令），可自由修改、替换或添加多个触发词（例如 /p、/测速、!ping）。带符号前缀的触发词将直接匹配消息开头；不带符号的词将配合 AstrBot 全局唤醒前缀使用。"
+  },
+  "mtr_commands": {
+    "description": "MTR 路由追踪快捷指令",
+    "type": "list",
+    "default": [
+      "/mtr"
+    ],
+    "hint": "MTR 路由追踪独立快捷触发词（默认 /mtr）；清空列表则禁用独立快捷指令，但仍可通过 /ping mtr 使用。"
+  },
+  "dns_commands": {
+    "description": "仅 DNS 模式快捷指令",
+    "type": "list",
+    "default": [
+      "/dns"
+    ],
+    "hint": "仅 DNS 解析（多 DNS / 多次查询）独立快捷触发词（默认 /dns）；清空列表则禁用独立快捷指令，但仍可通过 /ping dns 使用。"
+  },
+  "tcping_commands": {
+    "description": "TCPing 端口测速快捷指令",
+    "type": "list",
+    "default": [
+      "/tcping",
+      "/tcpping"
+    ],
+    "hint": "TCPing 独立快捷触发词（默认 /tcping、/tcpping）；清空列表则禁用独立快捷指令，但仍可通过 /ping tcp 使用。"
+  },
+  "multiping_commands": {
+    "description": "多节点 API Ping 快捷指令",
+    "type": "list",
+    "default": [
+      "/mping"
+    ],
+    "hint": "公共 API 全球多节点 Ping 独立快捷触发词（默认 /mping）；清空列表则禁用独立快捷指令，但仍可通过 /ping multi 使用。"
   },
   "dns_preset": {
     "description": "默认 DNS 解析服务器",
@@ -54,7 +87,7 @@
       "HTTPS 加密 DNS，支持海外或代理环境",
       "在下方自由填写自建内网 DNS、自定义端口或 DoH URL"
     ],
-    "hint": "用于 Ping 域名时的默认 DNS 解析服务器；用户也可在单次指令中通过 -d / --dns / @DNS 临时指定其他 DNS。"
+    "hint": "用于 Ping / TCPing / MTR 解析域名时的默认 DNS 服务器；用户也可在单次指令中通过 -d / --dns / @DNS 临时指定其他 DNS。"
   },
   "custom_dns_server": {
     "description": "自定义默认 DNS 服务器地址",
@@ -64,6 +97,51 @@
       "dns_preset": "custom"
     },
     "hint": "支持 IPv4/IPv6（如 223.5.5.5、192.168.1.2:5353、[2400:3200::1]:53）、tcp://8.8.8.8:53 或 DoH 地址（https://dns.alidns.com/dns-query）。后台配置的自建内网 DNS 不受本地 IP 拦截限制。"
+  },
+  "multiping_provider": {
+    "description": "多节点 Ping 公共 API 数据源",
+    "type": "string",
+    "default": "auto",
+    "options": [
+      "auto",
+      "globalping",
+      "check-host"
+    ],
+    "labels": [
+      "自动容错（优先 Globalping，限流或失败时自动回退 Check-Host）",
+      "Globalping API v1（免费免密钥，支持指定地区与 IPv4/IPv6）",
+      "Check-Host.net JSON API（免费免密钥，附带在线报告链接）"
+    ],
+    "subtitles": [
+      "兼顾自定义地区与高可用性，推荐默认开启",
+      "由 jsDelivr 提供的全球开放探测网络，未认证每小时 250 次",
+      "覆盖欧亚美多地节点，无需密钥直接调用"
+    ],
+    "hint": "仅在使用多节点 Ping（/mping 或 /ping multi）时生效；若国内网络直连不稳定，可在高级设置中配置外部 HTTP 代理。"
+  },
+  "multiping_default_nodes": {
+    "description": "多节点 Ping 默认节点数量",
+    "type": "int",
+    "default": 6,
+    "slider": {
+      "min": 1,
+      "max": 12,
+      "step": 1
+    },
+    "hint": "未通过 --nodes 指定时，默认向公共 API 请求的全球探测节点数量。"
+  },
+  "multiping_default_locations": {
+    "description": "多节点 Ping 默认地区列表（Globalping）",
+    "type": "list",
+    "default": [
+      "HK",
+      "JP",
+      "SG",
+      "US",
+      "DE",
+      "GB"
+    ],
+    "hint": "Globalping 默认优先抽取的地区/国家代码（如 HK、JP、SG、US、DE、GB、asia、europe）；留空则由 Globalping 在全球随机均衡挑选节点。"
   },
   "output_markdown": {
     "description": "使用 Markdown 格式输出",
@@ -75,7 +153,7 @@
     "description": "回传解析 IP 的地理位置与运营商",
     "type": "bool",
     "default": true,
-    "hint": "开启后在 Ping 的同时异步查询目标解析 IP 的归属地、ISP 与 ASN 信息；关闭后仅执行本地 Ping，不发起外部 IP 归属地请求。"
+    "hint": "开启后在探测的同时异步查询目标解析 IP 的归属地、ISP 与 ASN 信息；关闭后不发起外部 IP 归属地请求。"
   },
   "ip_geo_provider": {
     "description": "IP 归属地查询源",
@@ -102,14 +180,14 @@
     "hint": "仅在开启「回传解析 IP 的地理位置与运营商」时生效。"
   },
   "block_local_ip": {
-    "description": "阻止本地/内网/保留 IP 的 Ping 请求",
+    "description": "阻止本地/内网/保留 IP 的探测请求",
     "type": "bool",
     "default": true,
     "obvious_hint": true,
     "hint": "强烈建议保持开启。开启后将拦截回环地址（127.0.0.0/8、::1）、私有内网（10/8、172.16/12、192.168/16、fc00::/7）、链路本地/云元数据（169.254/16、fe80::/10）、localhost/*.local 等目标，并校验全部 DNS 解析结果及用户单次传入的 -d DNS 服务器，防止 DNS 重绑定与 SSRF。"
   },
   "default_count": {
-    "description": "默认 Ping 次数",
+    "description": "默认 Ping / TCPing 次数",
     "type": "int",
     "default": 4,
     "slider": {
@@ -117,10 +195,10 @@
       "max": 10,
       "step": 1
     },
-    "hint": "当用户在指令中未指定次数时，默认发送的 ICMP 探测包数量。"
+    "hint": "当用户在指令中未指定次数时，默认发送的 ICMP Ping / TCPing 探测次数。"
   },
   "max_count": {
-    "description": "单次允许的最大 Ping 次数",
+    "description": "单次允许的最大探测次数",
     "type": "int",
     "default": 10,
     "slider": {
@@ -128,10 +206,10 @@
       "max": 20,
       "step": 1
     },
-    "hint": "限制用户通过 -c / -n 参数指定的最大发包数，防止长时间占用资源。"
+    "hint": "限制用户通过 -c / -n 参数指定的最大发包或 DNS 解析次数，防止长时间占用资源。"
   },
   "timeout_seconds": {
-    "description": "单包超时时间（秒）",
+    "description": "单次探测超时时间（秒）",
     "type": "int",
     "default": 3,
     "slider": {
@@ -139,12 +217,12 @@
       "max": 10,
       "step": 1
     },
-    "hint": "单个 Ping 探测包的等待超时时间（秒）。"
+    "hint": "单个 Ping / TCPing 探测包的等待超时时间（秒）。"
   },
   "advanced": {
     "description": "高级与安全设置",
     "type": "object",
-    "hint": "探测引擎、DNS 参数控制、黑白名单、展示细节与代理配置。",
+    "hint": "探测引擎、MTR / TCPing / 仅 DNS / 多节点参数控制、黑白名单与代理配置。",
     "items": {
       "ping_backend": {
         "description": "Ping 探测引擎",
@@ -167,6 +245,128 @@
         ],
         "hint": "默认自动模式即可覆盖 Docker 精简镜像（无 ping 命令）、Linux、macOS 与 Windows。"
       },
+      "mtr_backend": {
+        "description": "MTR 路由追踪引擎",
+        "type": "string",
+        "default": "auto",
+        "options": [
+          "auto",
+          "builtin",
+          "system"
+        ],
+        "labels": [
+          "自动选择（优先系统 mtr，Windows 回退 tracert，Linux/Docker 回退内置纯 Python MTR）",
+          "仅内置纯 Python ICMP/ICMPv6 MTR（需要 RAW 套接字权限）",
+          "仅系统 mtr / tracert / traceroute 命令"
+        ],
+        "subtitles": [
+          "兼顾精简 Docker 容器免装 mtr 与 Windows 免管理员权限运行",
+          "纯 Python 流水线并发探测，支持 IPv4/IPv6",
+          "强制调用操作系统内置的 mtr、tracert 或 traceroute 工具"
+        ],
+        "hint": "在无 CAP_NET_RAW 的容器中，如果内置 MTR 无权限且未安装 mtr/traceroute，将会提示相应权限配置方法。"
+      },
+      "mtr_default_hops": {
+        "description": "MTR 默认最大跳数",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 5,
+          "max": 30,
+          "step": 1
+        },
+        "hint": "未通过 -H / --hops 指定时的默认最大路由跳数。"
+      },
+      "mtr_max_hops": {
+        "description": "MTR 允许的最大跳数上限",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 5,
+          "max": 30,
+          "step": 1
+        },
+        "hint": "限制用户单次可指定的最大路由跳数。"
+      },
+      "mtr_default_count": {
+        "description": "MTR 默认每跳发包次数",
+        "type": "int",
+        "default": 3,
+        "slider": {
+          "min": 1,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "未通过 -c 指定时，MTR 对每一跳默认发送的探测包数量。"
+      },
+      "hide_private_mtr_hops": {
+        "description": "隐藏 MTR 路径中的本地内网跳点 IP",
+        "type": "bool",
+        "default": true,
+        "hint": "在开启本地 IP 安全保护时，将路由路径中属于私有内网的中间跳点脱敏显示为 <内网跳点>，避免在群聊中暴露宿主机内网网关拓扑。"
+      },
+      "default_tcp_port": {
+        "description": "TCPing 默认端口",
+        "type": "int",
+        "default": 80,
+        "slider": {
+          "min": 1,
+          "max": 65535,
+          "step": 1
+        },
+        "hint": "当用户在 TCPing 指令中未指定端口（且目标非 https:// URL）时使用的默认 TCP 端口。"
+      },
+      "dns_only_default_servers": {
+        "description": "仅 DNS 模式默认并发查询的 DNS 列表",
+        "type": "list",
+        "default": [
+          "system",
+          "alidns",
+          "dnspod",
+          "cloudflare",
+          "google"
+        ],
+        "hint": "运行 /dns <域名> 且未手动传 -d / @DNS 时默认并发查询的 DNS 列表（支持 system / alidns / dnspod / 114 / cloudflare / google / quad9 / DoH URL / IP）。"
+      },
+      "max_dns_servers": {
+        "description": "仅 DNS 模式单次最多并发查询的 DNS 数量",
+        "type": "int",
+        "default": 8,
+        "slider": {
+          "min": 1,
+          "max": 12,
+          "step": 1
+        },
+        "hint": "限制用户在单次仅 DNS 指令中通过 -d / @DNS 指定的最大 DNS 服务器数量。"
+      },
+      "multiping_max_nodes": {
+        "description": "多节点 Ping 单次允许的最大节点数",
+        "type": "int",
+        "default": 12,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        },
+        "hint": "限制用户通过 --nodes / -N 指定的最大远程节点数量。"
+      },
+      "multiping_timeout": {
+        "description": "多节点 Ping 公共 API 总超时时间（秒）",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 5,
+          "max": 45,
+          "step": 1
+        },
+        "hint": "创建并轮询公共多节点 Ping API 任务的最长等待时间（秒）。"
+      },
+      "globalping_token": {
+        "description": "Globalping API 可选访问令牌（Token）",
+        "type": "string",
+        "default": "",
+        "hint": "留空即可免费免密钥使用 Globalping（每小时 250 次）；如有更高频使用需求，可在此填写 Globalping 免费个人 Token 提升额度。"
+      },
       "allow_custom_dns_command": {
         "description": "允许指令中单次自定义 DNS（-d / --dns / @DNS）",
         "type": "bool",
@@ -185,7 +385,7 @@
         "hint": "向自定义 UDP/TCP DNS 或 DoH 服务器发起单次查询的超时上限（秒）。"
       },
       "extra_blocked_cidrs": {
-        "description": "额外禁止 Ping 的 IP 或 CIDR 网段",
+        "description": "额外禁止探测的 IP 或 CIDR 网段",
         "type": "list",
         "default": [],
         "hint": "每项填写一个 IP 或 CIDR 网段（例如 100.64.0.0/10、203.0.113.0/24），无论是否开启本地 IP 拦截都会生效。"
@@ -200,13 +400,13 @@
         "description": "展示域名解析出的其他备选 IP",
         "type": "bool",
         "default": false,
-        "hint": "当域名解析返回多个 IPv4/IPv6 地址时，在结果中附带展示其余备选 IP（最多 4 个）。"
+        "hint": "当域名解析返回多个 IPv4/IPv6 地址时，在 Ping / TCPing 结果中附带展示其余备选 IP（最多 4 个）。"
       },
       "show_per_packet_rtt": {
-        "description": "展示逐包延迟明细",
+        "description": "展示逐包/逐次延迟明细",
         "type": "bool",
         "default": false,
-        "hint": "开启后在汇总信息下方展示每次收到的往返延迟数值。"
+        "hint": "开启后在 Ping / TCPing 汇总信息下方展示每次收到的往返延迟数值。"
       },
       "ip_geo_timeout": {
         "description": "IP 归属地查询超时时间（秒）",
@@ -220,10 +420,10 @@
         "hint": "单次 IP 归属地 HTTP 请求的超时上限（秒）。"
       },
       "geo_proxy": {
-        "description": "外部 HTTP 请求代理（IP 归属地与 DoH 可选）",
+        "description": "外部 HTTP 请求代理（归属地、DoH 与多节点 API 共用）",
         "type": "string",
         "default": "",
-        "hint": "用于外部 IP 归属地查询与 DoH（HTTPS DNS）请求（例如 http://127.0.0.1:7890），留空则直连；本地 ICMP Ping 与 UDP DNS 不走 HTTP 代理。"
+        "hint": "用于外部 IP 归属地查询、DoH（HTTPS DNS）及多节点公共 Ping API 请求（例如 http://127.0.0.1:7890），留空则直连；本地 ICMP Ping / TCPing / MTR 与 UDP DNS 不走 HTTP 代理。"
       }
     }
   }

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
+import re
 import secrets
 import socket
 import struct
+import time
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -20,8 +22,41 @@ IpVersionMode = Literal["auto", "v4", "v6"]
 DnsTransport = Literal["system", "udp", "tcp", "doh"]
 
 _QTYPE_A = 1
+_QTYPE_NS = 2
+_QTYPE_CNAME = 5
+_QTYPE_PTR = 12
+_QTYPE_MX = 15
+_QTYPE_TXT = 16
 _QTYPE_AAAA = 28
 _QCLASS_IN = 1
+
+DNS_RECORD_TYPES: dict[str, int] = {
+    "A": _QTYPE_A,
+    "AAAA": _QTYPE_AAAA,
+    "CNAME": _QTYPE_CNAME,
+    "MX": _QTYPE_MX,
+    "TXT": _QTYPE_TXT,
+    "NS": _QTYPE_NS,
+    "PTR": _QTYPE_PTR,
+}
+_QTYPE_NAMES: dict[int, str] = {v: k for k, v in DNS_RECORD_TYPES.items()}
+
+DEFAULT_MULTI_DNS_PRESETS: tuple[str, ...] = (
+    "system",
+    "alidns",
+    "dnspod",
+    "cloudflare",
+    "google",
+)
+ALL_MULTI_DNS_PRESETS: tuple[str, ...] = (
+    "alidns",
+    "dnspod",
+    "114",
+    "cloudflare",
+    "google",
+    "quad9",
+)
+_MULTI_DNS_ALL_ALIASES = frozenset({"all", "multi", "全部", "多dns"})
 _RCODE_LABELS = {
     1: "格式错误 (FORMERR)",
     2: "服务器失败 (SERVFAIL)",
@@ -78,6 +113,71 @@ class DnsServerSpec:
     doh_url: str = ""
     label: str = "系统默认 DNS"
     is_custom: bool = False
+
+
+@dataclass(frozen=True)
+class DnsRecord:
+    """Single decoded DNS resource record."""
+
+    rtype: str
+    value: str
+    ttl: int | None = None
+
+
+@dataclass
+class DnsServerQueryResult:
+    """Aggregated multi-attempt DNS query outcome for one DNS server."""
+
+    server_label: str
+    ok: bool
+    attempts: int = 1
+    successes: int = 0
+    records: list[DnsRecord] = field(default_factory=list)
+    ips: list[str] = field(default_factory=list)
+    cnames: list[str] = field(default_factory=list)
+    min_ms: float | None = None
+    avg_ms: float | None = None
+    max_ms: float | None = None
+    rtts_ms: list[float] = field(default_factory=list)
+    result_varied: bool = False
+    error_message: str = ""
+
+
+def parse_multi_dns_specs(
+    raw_items: list[str] | tuple[str, ...],
+    *,
+    max_servers: int = 8,
+) -> tuple[list[DnsServerSpec], str | None]:
+    """Parse one or more DNS specs (supporting commas and 'all' preset) into unique DnsServerSpec list."""
+    tokens: list[str] = []
+    for item in raw_items:
+        for part in re.split(r"[,，]+", str(item or "").strip()):
+            tok = part.strip()
+            if not tok:
+                continue
+            if tok.lower() in _MULTI_DNS_ALL_ALIASES:
+                tokens.extend(ALL_MULTI_DNS_PRESETS)
+            else:
+                tokens.append(tok)
+
+    if not tokens:
+        return [], "未指定有效的 DNS 服务器。"
+
+    specs: list[DnsServerSpec] = []
+    seen_keys: set[tuple[str, str, int, str]] = set()
+    for tok in tokens:
+        spec, err = parse_dns_spec(tok)
+        if err or spec is None:
+            return [], err or f"无效的 DNS 服务器：{tok}"
+        key = (spec.transport, spec.host, spec.port, spec.doh_url)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            specs.append(spec)
+
+    if len(specs) > max_servers:
+        return [], f"单次最多同时查询 {max_servers} 个 DNS 服务器（当前指定了 {len(specs)} 个）。"
+
+    return specs, None
 
 
 def resolve_dns_preset(preset: str, custom_value: str = "") -> str:
@@ -303,6 +403,128 @@ def parse_dns_response(
                 ips.append(addr)
 
     return ips, rcode, truncated
+
+
+def _read_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
+    """Decode a (possibly pointer-compressed) RFC 1035 domain name and return (name, next_offset)."""
+    size = len(packet)
+    pos = offset
+    next_offset: int | None = None
+    labels: list[str] = []
+    hops = 0
+
+    while pos < size:
+        hops += 1
+        if hops > 128:
+            raise ValueError("DNS 响应存在畸形指针循环")
+        length = packet[pos]
+        if length == 0:
+            if next_offset is None:
+                next_offset = pos + 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if pos + 2 > size:
+                raise ValueError("DNS 名称指针截断")
+            ptr = ((length & 0x3F) << 8) | packet[pos + 1]
+            if ptr >= size:
+                raise ValueError("DNS 名称指针越界")
+            if next_offset is None:
+                next_offset = pos + 2
+            pos = ptr
+            continue
+        if length > 63:
+            raise ValueError("DNS 名称标签格式无效")
+        end = pos + 1 + length
+        if end > size:
+            raise ValueError("DNS 名称标签截断")
+        labels.append(packet[pos + 1 : end].decode("ascii", errors="replace"))
+        pos = end
+    else:
+        raise ValueError("DNS 名称超出报文边界")
+
+    return ".".join(labels), (next_offset if next_offset is not None else pos)
+
+
+def parse_dns_response_detailed(
+    packet: bytes,
+    *,
+    expected_txid: int | None,
+    accept_qtypes: set[int] | None = None,
+) -> tuple[list[DnsRecord], int, bool]:
+    """Parse RFC 1035 DNS response and return detailed (records, rcode, truncated)."""
+    if len(packet) < 12:
+        raise ValueError("DNS 响应报文过短")
+
+    txid, flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHHH", packet[:12])
+    if expected_txid is not None and txid != (expected_txid & 0xFFFF):
+        raise ValueError("DNS 响应 Transaction ID 不匹配")
+    if (flags & 0x8000) == 0:
+        raise ValueError("收到的报文不是 DNS 响应")
+
+    truncated = bool(flags & 0x0200)
+    rcode = flags & 0x000F
+
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(packet, offset)
+        if offset + 4 > len(packet):
+            raise ValueError("DNS Question 段截断")
+        offset += 4
+
+    records: list[DnsRecord] = []
+    seen: set[tuple[str, str]] = set()
+    for _ in range(ancount):
+        if offset >= len(packet):
+            break
+        offset = _skip_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            break
+        rtype, rclass, ttl, rdlength = struct.unpack("!HHIH", packet[offset : offset + 10])
+        offset += 10
+        rdata_offset = offset
+        if offset + rdlength > len(packet):
+            break
+        rdata = packet[offset : offset + rdlength]
+        offset += rdlength
+
+        if rclass != _QCLASS_IN:
+            continue
+        if accept_qtypes is not None and rtype not in accept_qtypes:
+            continue
+
+        value = ""
+        try:
+            if rtype == _QTYPE_A and rdlength == 4:
+                value = str(ipaddress.IPv4Address(rdata))
+            elif rtype == _QTYPE_AAAA and rdlength == 16:
+                value = str(ipaddress.IPv6Address(rdata))
+            elif rtype in {_QTYPE_CNAME, _QTYPE_NS, _QTYPE_PTR}:
+                value, _ = _read_dns_name(packet, rdata_offset)
+            elif rtype == _QTYPE_MX and rdlength >= 3:
+                pref = struct.unpack("!H", rdata[:2])[0]
+                exchange, _ = _read_dns_name(packet, rdata_offset + 2)
+                value = f"{pref} {exchange}"
+            elif rtype == _QTYPE_TXT:
+                chunks: list[str] = []
+                tpos = 0
+                while tpos < len(rdata):
+                    clen = rdata[tpos]
+                    tpos += 1
+                    chunks.append(rdata[tpos : tpos + clen].decode("utf-8", errors="replace"))
+                    tpos += clen
+                value = "".join(chunks)
+        except Exception:
+            continue
+
+        if not value:
+            continue
+        rtype_name = _QTYPE_NAMES.get(rtype, f"TYPE{rtype}")
+        dedup_key = (rtype_name, value)
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            records.append(DnsRecord(rtype=rtype_name, value=value, ttl=int(ttl)))
+
+    return records, rcode, truncated
 
 
 class _UdpDnsClientProtocol(asyncio.DatagramProtocol):
@@ -679,3 +901,307 @@ class DnsResolver:
             if resp.status != 200:
                 raise RuntimeError(f"DoH 返回 HTTP {resp.status}")
             return await resp.read()
+
+    async def query_multi_servers(
+        self,
+        host: str,
+        *,
+        dns_specs: list[DnsServerSpec],
+        ip_version: IpVersionMode = "auto",
+        record_type: str = "",
+        attempts: int = 1,
+        timeout_seconds: int = 4,
+        proxy: str = "",
+    ) -> list[DnsServerQueryResult]:
+        """Query one or more DNS servers concurrently, each for 1..N attempts."""
+        try:
+            lookup_host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return [
+                DnsServerQueryResult(
+                    server_label=spec.label,
+                    ok=False,
+                    attempts=max(1, attempts),
+                    error_message=f"域名格式无效：{host}",
+                )
+                for spec in dns_specs
+            ]
+
+        safe_attempts = max(1, int(attempts))
+        safe_timeout = max(1, int(timeout_seconds))
+        rec_upper = (record_type or "").strip().upper()
+        if rec_upper and rec_upper in DNS_RECORD_TYPES:
+            qtypes = [DNS_RECORD_TYPES[rec_upper]]
+        elif ip_version == "v4":
+            qtypes = [_QTYPE_A]
+        elif ip_version == "v6":
+            qtypes = [_QTYPE_AAAA]
+        else:
+            qtypes = [_QTYPE_A, _QTYPE_AAAA]
+
+        tasks = [
+            self._query_single_server_multi_attempts(
+                lookup_host,
+                display_host=host,
+                spec=spec,
+                qtypes=qtypes,
+                ip_version=ip_version,
+                record_type=rec_upper,
+                attempts=safe_attempts,
+                timeout_seconds=safe_timeout,
+                proxy=proxy,
+            )
+            for spec in dns_specs
+        ]
+        return list(await asyncio.gather(*tasks))
+
+    async def _query_single_server_multi_attempts(
+        self,
+        lookup_host: str,
+        *,
+        display_host: str,
+        spec: DnsServerSpec,
+        qtypes: list[int],
+        ip_version: IpVersionMode,
+        record_type: str,
+        attempts: int,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> DnsServerQueryResult:
+        if spec.transport == "system" and record_type and record_type not in {"A", "AAAA"}:
+            return DnsServerQueryResult(
+                server_label=spec.label,
+                ok=False,
+                attempts=attempts,
+                successes=0,
+                error_message=f"系统默认 DNS 仅支持 A/AAAA，查询 {record_type} 请指定自定义 DNS（如 -d ali）",
+            )
+
+        rtts_ms: list[float] = []
+        all_records: list[DnsRecord] = []
+        seen_records: set[tuple[str, str]] = set()
+        all_ips: list[str] = []
+        all_cnames: list[str] = []
+        round_signatures: list[tuple[str, ...]] = []
+        last_error = ""
+        successes = 0
+
+        for idx in range(attempts):
+            t0 = time.perf_counter()
+            if spec.transport == "system":
+                sys_v: IpVersionMode = (
+                    "v4"
+                    if record_type == "A"
+                    else ("v6" if record_type == "AAAA" else ip_version)
+                )
+                ips, err = await self._resolve_system(
+                    lookup_host,
+                    display_host=display_host,
+                    ip_version=sys_v,
+                    timeout_seconds=timeout_seconds,
+                )
+                elapsed_ms = max(0.05, round((time.perf_counter() - t0) * 1000.0, 2))
+                if err or not ips:
+                    last_error = err or "未找到记录"
+                else:
+                    successes += 1
+                    rtts_ms.append(elapsed_ms)
+                    sig_items: list[str] = []
+                    for ip_item in ips:
+                        rtype_name = "AAAA" if ":" in ip_item else "A"
+                        sig_items.append(f"{rtype_name}:{ip_item}")
+                        if ip_item not in all_ips:
+                            all_ips.append(ip_item)
+                        if (rtype_name, ip_item) not in seen_records:
+                            seen_records.add((rtype_name, ip_item))
+                            all_records.append(DnsRecord(rtype=rtype_name, value=ip_item))
+                    round_signatures.append(tuple(sorted(sig_items)))
+            else:
+                records, err = await self._query_custom_server_once_detailed(
+                    lookup_host,
+                    display_host=display_host,
+                    qtypes=qtypes,
+                    spec=spec,
+                    timeout_seconds=timeout_seconds,
+                    proxy=proxy,
+                )
+                elapsed_ms = max(0.05, round((time.perf_counter() - t0) * 1000.0, 2))
+                if err or not records:
+                    last_error = err or "未找到记录"
+                else:
+                    successes += 1
+                    rtts_ms.append(elapsed_ms)
+                    sig_items = []
+                    for rec in records:
+                        if rec.rtype in {"A", "AAAA"}:
+                            if rec.value not in all_ips:
+                                all_ips.append(rec.value)
+                            sig_items.append(f"{rec.rtype}:{rec.value}")
+                        elif rec.rtype == "CNAME":
+                            if rec.value not in all_cnames:
+                                all_cnames.append(rec.value)
+                            if record_type == "CNAME":
+                                sig_items.append(f"{rec.rtype}:{rec.value}")
+                        else:
+                            sig_items.append(f"{rec.rtype}:{rec.value}")
+                        if (rec.rtype, rec.value) not in seen_records:
+                            seen_records.add((rec.rtype, rec.value))
+                            all_records.append(rec)
+                    round_signatures.append(tuple(sorted(sig_items)))
+
+            if idx + 1 < attempts:
+                await asyncio.sleep(0.05)
+
+        min_ms = min(rtts_ms) if rtts_ms else None
+        max_ms = max(rtts_ms) if rtts_ms else None
+        avg_ms = round(sum(rtts_ms) / len(rtts_ms), 2) if rtts_ms else None
+        varied = len(set(round_signatures)) > 1 if len(round_signatures) > 1 else False
+
+        return DnsServerQueryResult(
+            server_label=spec.label,
+            ok=successes > 0,
+            attempts=attempts,
+            successes=successes,
+            records=all_records,
+            ips=all_ips,
+            cnames=all_cnames,
+            min_ms=min_ms,
+            avg_ms=avg_ms,
+            max_ms=max_ms,
+            rtts_ms=rtts_ms,
+            result_varied=varied,
+            error_message="" if successes > 0 else (last_error or "解析失败"),
+        )
+
+    async def _query_custom_server_once_detailed(
+        self,
+        lookup_host: str,
+        *,
+        display_host: str,
+        qtypes: list[int],
+        spec: DnsServerSpec,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> tuple[list[DnsRecord], str | None]:
+        tasks = [
+            self._query_single_rr_detailed(
+                lookup_host,
+                qtype,
+                spec,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+            )
+            for qtype in qtypes
+        ]
+        results = await asyncio.gather(*tasks)
+
+        merged: list[DnsRecord] = []
+        seen: set[tuple[str, str]] = set()
+        rcodes: list[int] = []
+        errors: list[str] = []
+
+        for qtype, (recs, rcode, err) in zip(qtypes, results, strict=True):
+            if err:
+                errors.append(err)
+                continue
+            if rcode is not None:
+                rcodes.append(rcode)
+            for rec in recs:
+                # Keep requested record type plus CNAME chain discovered during A/AAAA lookup
+                if (rec.rtype, rec.value) not in seen:
+                    seen.add((rec.rtype, rec.value))
+                    merged.append(rec)
+
+        # If querying A/AAAA, consider successful only if at least one non-CNAME target record exists
+        requested_names = {_QTYPE_NAMES.get(qt, "") for qt in qtypes}
+        has_requested = any(rec.rtype in requested_names for rec in merged)
+        if has_requested:
+            return merged, None
+
+        if any(rc == 3 for rc in rcodes):
+            return [], f"域名 {display_host} 不存在 (NXDOMAIN)"
+        non_zero = [rc for rc in rcodes if rc != 0]
+        if non_zero:
+            return [], _RCODE_LABELS.get(non_zero[0], f"RCODE={non_zero[0]}")
+        if errors:
+            return [], errors[0]
+        if len(qtypes) == 1:
+            qname = _QTYPE_NAMES.get(qtypes[0], f"TYPE{qtypes[0]}")
+            return [], f"未找到 {qname} 记录"
+        return [], "未找到有效记录"
+
+    async def _query_single_rr_detailed(
+        self,
+        domain: str,
+        qtype: int,
+        spec: DnsServerSpec,
+        *,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> tuple[list[DnsRecord], int | None, str | None]:
+        try:
+            txid, query_pkt = build_dns_query(domain, qtype)
+        except ValueError as exc:
+            return [], None, str(exc)
+
+        accept_types = {qtype}
+        if qtype in {_QTYPE_A, _QTYPE_AAAA}:
+            accept_types.add(_QTYPE_CNAME)
+
+        try:
+            if spec.transport == "doh":
+                raw_resp = await self._exchange_doh(
+                    spec.doh_url,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                    proxy=proxy,
+                )
+                recs, rcode, _tc = parse_dns_response_detailed(
+                    raw_resp,
+                    expected_txid=txid,
+                    accept_qtypes=accept_types,
+                )
+                return recs, rcode, None
+
+            if spec.transport == "tcp":
+                raw_resp = await self._exchange_tcp(
+                    spec.host,
+                    spec.port,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                )
+                recs, rcode, _tc = parse_dns_response_detailed(
+                    raw_resp,
+                    expected_txid=txid,
+                    accept_qtypes=accept_types,
+                )
+                return recs, rcode, None
+
+            raw_resp = await self._exchange_udp(
+                spec.host,
+                spec.port,
+                query_pkt,
+                timeout_seconds=timeout_seconds,
+            )
+            recs, rcode, truncated = parse_dns_response_detailed(
+                raw_resp,
+                expected_txid=txid,
+                accept_qtypes=accept_types,
+            )
+            if truncated:
+                raw_tcp = await self._exchange_tcp(
+                    spec.host,
+                    spec.port,
+                    query_pkt,
+                    timeout_seconds=timeout_seconds,
+                )
+                recs, rcode, _ = parse_dns_response_detailed(
+                    raw_tcp,
+                    expected_txid=txid,
+                    accept_qtypes=accept_types,
+                )
+            return recs, rcode, None
+        except TimeoutError:
+            return [], None, f"查询超时（{timeout_seconds}s）"
+        except Exception as exc:
+            return [], None, str(exc)
