@@ -756,6 +756,43 @@ class DnsResolver:
             return [], f"DNS 解析失败（{spec.label}）：未找到 {display_host} 的 IPv6 (AAAA) 记录。"
         return [], f"DNS 解析失败（{spec.label}）：未找到 {display_host} 的有效 IP 记录。"
 
+    async def _send_dns_wire_query(
+        self,
+        domain: str,
+        qtype: int,
+        spec: DnsServerSpec,
+        *,
+        timeout_seconds: int,
+        proxy: str,
+    ) -> tuple[int, bytes, bool]:
+        """Send one DNS wire query over DoH/TCP/UDP (with TC-bit TCP fallback)."""
+        txid, query_pkt = build_dns_query(domain, qtype)
+        if spec.transport == "doh":
+            raw_resp = await self._exchange_doh(
+                spec.doh_url,
+                query_pkt,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+            )
+            return txid, raw_resp, False
+
+        if spec.transport == "tcp":
+            raw_resp = await self._exchange_tcp(
+                spec.host,
+                spec.port,
+                query_pkt,
+                timeout_seconds=timeout_seconds,
+            )
+            return txid, raw_resp, False
+
+        raw_resp = await self._exchange_udp(
+            spec.host,
+            spec.port,
+            query_pkt,
+            timeout_seconds=timeout_seconds,
+        )
+        return txid, raw_resp, True
+
     async def _query_single_rr(
         self,
         domain: str,
@@ -766,51 +803,20 @@ class DnsResolver:
         proxy: str,
     ) -> tuple[list[str], int | None, str | None]:
         try:
-            txid, query_pkt = build_dns_query(domain, qtype)
-        except ValueError as exc:
-            return [], None, str(exc)
-
-        try:
-            if spec.transport == "doh":
-                raw_resp = await self._exchange_doh(
-                    spec.doh_url,
-                    query_pkt,
-                    timeout_seconds=timeout_seconds,
-                    proxy=proxy,
-                )
-                ips, rcode, _tc = parse_dns_response(
-                    raw_resp,
-                    expected_txid=txid,
-                    expected_qtype=qtype,
-                )
-                return ips, rcode, None
-
-            if spec.transport == "tcp":
-                raw_resp = await self._exchange_tcp(
-                    spec.host,
-                    spec.port,
-                    query_pkt,
-                    timeout_seconds=timeout_seconds,
-                )
-                ips, rcode, _tc = parse_dns_response(
-                    raw_resp,
-                    expected_txid=txid,
-                    expected_qtype=qtype,
-                )
-                return ips, rcode, None
-
-            raw_resp = await self._exchange_udp(
-                spec.host,
-                spec.port,
-                query_pkt,
+            txid, raw_resp, can_retry_tcp = await self._send_dns_wire_query(
+                domain,
+                qtype,
+                spec,
                 timeout_seconds=timeout_seconds,
+                proxy=proxy,
             )
             ips, rcode, truncated = parse_dns_response(
                 raw_resp,
                 expected_txid=txid,
                 expected_qtype=qtype,
             )
-            if truncated:
+            if truncated and can_retry_tcp:
+                _, query_pkt = build_dns_query(domain, qtype, txid=txid)
                 raw_tcp = await self._exchange_tcp(
                     spec.host,
                     spec.port,
@@ -825,6 +831,8 @@ class DnsResolver:
             return ips, rcode, None
         except TimeoutError:
             return [], None, f"连接 DNS 服务器超时（{timeout_seconds}s）"
+        except ValueError as exc:
+            return [], None, str(exc)
         except Exception as exc:
             return [], None, str(exc)
 
@@ -1139,56 +1147,25 @@ class DnsResolver:
         timeout_seconds: int,
         proxy: str,
     ) -> tuple[list[DnsRecord], int | None, str | None]:
-        try:
-            txid, query_pkt = build_dns_query(domain, qtype)
-        except ValueError as exc:
-            return [], None, str(exc)
-
         accept_types = {qtype}
         if qtype in {_QTYPE_A, _QTYPE_AAAA}:
             accept_types.add(_QTYPE_CNAME)
 
         try:
-            if spec.transport == "doh":
-                raw_resp = await self._exchange_doh(
-                    spec.doh_url,
-                    query_pkt,
-                    timeout_seconds=timeout_seconds,
-                    proxy=proxy,
-                )
-                recs, rcode, _tc = parse_dns_response_detailed(
-                    raw_resp,
-                    expected_txid=txid,
-                    accept_qtypes=accept_types,
-                )
-                return recs, rcode, None
-
-            if spec.transport == "tcp":
-                raw_resp = await self._exchange_tcp(
-                    spec.host,
-                    spec.port,
-                    query_pkt,
-                    timeout_seconds=timeout_seconds,
-                )
-                recs, rcode, _tc = parse_dns_response_detailed(
-                    raw_resp,
-                    expected_txid=txid,
-                    accept_qtypes=accept_types,
-                )
-                return recs, rcode, None
-
-            raw_resp = await self._exchange_udp(
-                spec.host,
-                spec.port,
-                query_pkt,
+            txid, raw_resp, can_retry_tcp = await self._send_dns_wire_query(
+                domain,
+                qtype,
+                spec,
                 timeout_seconds=timeout_seconds,
+                proxy=proxy,
             )
             recs, rcode, truncated = parse_dns_response_detailed(
                 raw_resp,
                 expected_txid=txid,
                 accept_qtypes=accept_types,
             )
-            if truncated:
+            if truncated and can_retry_tcp:
+                _, query_pkt = build_dns_query(domain, qtype, txid=txid)
                 raw_tcp = await self._exchange_tcp(
                     spec.host,
                     spec.port,
@@ -1203,5 +1180,7 @@ class DnsResolver:
             return recs, rcode, None
         except TimeoutError:
             return [], None, f"查询超时（{timeout_seconds}s）"
+        except ValueError as exc:
+            return [], None, str(exc)
         except Exception as exc:
             return [], None, str(exc)

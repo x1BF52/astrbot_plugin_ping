@@ -1,7 +1,8 @@
-"""Async IP geolocation lookup with multi-provider fallback, total timeout cap, and TTL cache."""
+"""Async IP geolocation lookup with multi-provider fallback, batch lookup, total timeout cap, and TTL cache."""
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from typing import Any
 
 import aiohttp
 
+from .localization import localize_city, localize_country, localize_region
 from .security import is_public_routable_ip
 
 _GEO_CACHE_TTL_SECONDS = 600.0
@@ -25,20 +27,21 @@ class IpGeoInfo:
     asn: str = ""
     provider: str = ""
 
-    def format_summary(self, *, use_markdown: bool = False) -> str:
-        """Render a concise single-line geolocation description."""
+    def format_summary(self, *, use_markdown: bool = False, show_isp: bool = False) -> str:
+        """Render a concise single-line geolocation description (ISP/ASN optional)."""
         parts: list[str] = []
         if self.location:
             parts.append(self.location)
-        net_parts: list[str] = []
-        if self.isp:
-            net_parts.append(self.isp)
-        if self.asn and self.asn not in self.isp:
-            net_parts.append(f"`{self.asn}`" if use_markdown else self.asn)
-        if net_parts:
-            parts.append(
-                f"{net_parts[0]} ({net_parts[1]})" if len(net_parts) == 2 else net_parts[0]
-            )
+        if show_isp:
+            net_parts: list[str] = []
+            if self.isp:
+                net_parts.append(self.isp)
+            if self.asn and self.asn not in self.isp:
+                net_parts.append(f"`{self.asn}`" if use_markdown else self.asn)
+            if net_parts:
+                parts.append(
+                    f"{net_parts[0]} ({net_parts[1]})" if len(net_parts) == 2 else net_parts[0]
+                )
         sep = " · " if use_markdown else " | "
         return sep.join(parts) if parts else "未知"
 
@@ -48,7 +51,21 @@ def _join_unique_geo(*parts: Any) -> str:
     cleaned: list[str] = []
     for part in parts:
         val = str(part or "").strip()
-        if val and val not in cleaned:
+        if not val:
+            continue
+        norm = val[:-1] if val.endswith("市") and len(val) > 2 else val
+        replaced = False
+        already_exists = False
+        for i, existing in enumerate(cleaned):
+            existing_norm = existing[:-1] if existing.endswith("市") and len(existing) > 2 else existing
+            if existing == val or existing_norm == norm:
+                # Prefer the more concise form (e.g. "北京" over "北京市")
+                if len(val) < len(existing):
+                    cleaned[i] = val
+                replaced = True
+                already_exists = True
+                break
+        if not already_exists and not replaced:
             cleaned.append(val)
     return " ".join(cleaned)
 
@@ -70,19 +87,21 @@ class GeoLookupService:
         provider: str = "auto",
         timeout_seconds: int = 4,
         proxy: str = "",
+        city_name_zh: bool = True,
     ) -> tuple[IpGeoInfo | None, bool]:
         """Query geolocation/ISP info with total time budget so fallback never stalls."""
         if not is_public_routable_ip(ip_str):
             return IpGeoInfo(location="本地/内网地址", provider="local"), False
 
+        cache_key = self._cache_key(ip_str, city_name_zh=city_name_zh)
         now = time.monotonic()
-        cached = self._cache.get(ip_str)
+        cached = self._cache.get(cache_key)
         if cached is not None:
             expires_at, info = cached
             if expires_at > now:
-                self._cache.move_to_end(ip_str)
+                self._cache.move_to_end(cache_key)
                 return info, False
-            self._cache.pop(ip_str, None)
+            self._cache.pop(cache_key, None)
 
         provider_norm = (provider or "auto").strip().lower()
         chain = (
@@ -107,18 +126,149 @@ class GeoLookupService:
                 ip_str,
                 timeout=req_timeout,
                 proxy=proxy_arg,
+                city_name_zh=city_name_zh,
             )
             if info is not None:
-                self._store_cache(ip_str, info)
+                self._store_cache(cache_key, info)
                 return info, False
 
         return None, True
 
-    def _store_cache(self, ip_str: str, info: IpGeoInfo) -> None:
-        self._cache[ip_str] = (time.monotonic() + _GEO_CACHE_TTL_SECONDS, info)
-        self._cache.move_to_end(ip_str)
+    async def lookup_batch(
+        self,
+        ips: list[str],
+        *,
+        provider: str = "auto",
+        timeout_seconds: int = 4,
+        proxy: str = "",
+        city_name_zh: bool = True,
+    ) -> dict[str, IpGeoInfo]:
+        """Query geolocation for multiple IPs using ip-api batch endpoint with concurrent fallback."""
+        results: dict[str, IpGeoInfo] = {}
+        pending: list[str] = []
+        now = time.monotonic()
+
+        for ip_str in ips:
+            if not ip_str or ip_str in results or ip_str in pending:
+                continue
+            if not is_public_routable_ip(ip_str):
+                results[ip_str] = IpGeoInfo(location="本地/内网地址", provider="local")
+                continue
+            cache_key = self._cache_key(ip_str, city_name_zh=city_name_zh)
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                expires_at, info = cached
+                if expires_at > now:
+                    self._cache.move_to_end(cache_key)
+                    results[ip_str] = info
+                    continue
+                self._cache.pop(cache_key, None)
+            pending.append(ip_str)
+
+        if not pending:
+            return results
+
+        provider_norm = (provider or "auto").strip().lower()
+        proxy_arg = proxy.strip() or None
+        session = await self._get_session()
+
+        # Fast path: ip-api.com batch endpoint handles up to 100 IPs in a single POST
+        if provider_norm in {"auto", "ip-api"} and hasattr(session, "post"):
+            batch_found = await self._query_ipapi_batch(
+                session,
+                pending[:100],
+                timeout=aiohttp.ClientTimeout(total=float(max(2, timeout_seconds))),
+                proxy=proxy_arg,
+                city_name_zh=city_name_zh,
+            )
+            for ip_str, info in batch_found.items():
+                self._store_cache(self._cache_key(ip_str, city_name_zh=city_name_zh), info)
+                results[ip_str] = info
+            pending = [ip for ip in pending if ip not in results]
+
+        if not pending:
+            return results
+
+        # Fallback: bounded concurrent individual lookups
+        sem = asyncio.Semaphore(5)
+
+        async def _one(ip_item: str) -> tuple[str, IpGeoInfo | None]:
+            async with sem:
+                info, _ = await self.lookup(
+                    ip_item,
+                    provider=provider_norm,
+                    timeout_seconds=timeout_seconds,
+                    proxy=proxy,
+                    city_name_zh=city_name_zh,
+                )
+                return ip_item, info
+
+        pairs = await asyncio.gather(*(_one(ip) for ip in pending))
+        for ip_item, info in pairs:
+            if info is not None:
+                results[ip_item] = info
+        return results
+
+    @staticmethod
+    def _cache_key(ip_str: str, *, city_name_zh: bool) -> str:
+        return f"{ip_str}|{'zh' if city_name_zh else 'en'}"
+
+    def _store_cache(self, cache_key: str, info: IpGeoInfo) -> None:
+        self._cache[cache_key] = (time.monotonic() + _GEO_CACHE_TTL_SECONDS, info)
+        self._cache.move_to_end(cache_key)
         while len(self._cache) > _GEO_CACHE_MAX_SIZE:
             self._cache.popitem(last=False)
+
+    async def _query_ipapi_batch(
+        self,
+        session: aiohttp.ClientSession,
+        ips: list[str],
+        *,
+        timeout: aiohttp.ClientTimeout,
+        proxy: str | None,
+        city_name_zh: bool,
+    ) -> dict[str, IpGeoInfo]:
+        lang_param = "lang=zh-CN&" if city_name_zh else ""
+        url = f"http://ip-api.com/batch?{lang_param}fields=status,query,country,regionName,city,isp,org,as"
+        try:
+            async with session.post(url, json=ips, timeout=timeout, proxy=proxy) as resp:
+                if resp.status != 200:
+                    return {}
+                data = await resp.json(content_type=None)
+        except Exception:
+            return {}
+
+        if not isinstance(data, list):
+            return {}
+
+        found: dict[str, IpGeoInfo] = {}
+        for item in data:
+            if not isinstance(item, dict) or item.get("status") != "success":
+                continue
+            ip_val = str(item.get("query") or "").strip()
+            if not ip_val:
+                continue
+            info = self._parse_ipapi_entry(item, city_name_zh=city_name_zh)
+            if info is not None:
+                found[ip_val] = info
+        return found
+
+    @staticmethod
+    def _parse_ipapi_entry(data: dict[str, Any], *, city_name_zh: bool) -> IpGeoInfo | None:
+        country = str(data.get("country") or "").strip()
+        region = str(data.get("regionName") or "").strip()
+        city = str(data.get("city") or "").strip()
+        if city_name_zh:
+            country = localize_country(country, use_zh=True)
+            region = localize_region(region, use_zh=True)
+            city = localize_city(city, use_zh=True)
+        location = _join_unique_geo(country, region, city)
+        isp = str(data.get("isp") or data.get("org") or "").strip()
+        as_raw = str(data.get("as") or "").strip()
+        asn = as_raw.split(" ", 1)[0] if as_raw.upper().startswith("AS") else ""
+        if not location and not isp:
+            return None
+        return IpGeoInfo(location=location, isp=isp, asn=asn, provider="ip-api")
 
     async def _query_single_provider(
         self,
@@ -128,12 +278,14 @@ class GeoLookupService:
         *,
         timeout: aiohttp.ClientTimeout,
         proxy: str | None,
+        city_name_zh: bool = True,
     ) -> IpGeoInfo | None:
         try:
             if provider == "ip-api":
+                lang_param = "lang=zh-CN&" if city_name_zh else ""
                 url = (
                     f"http://ip-api.com/json/{ip_str}"
-                    "?lang=zh-CN&fields=status,country,regionName,city,isp,org,as"
+                    f"?{lang_param}fields=status,country,regionName,city,isp,org,as"
                 )
                 async with session.get(url, timeout=timeout, proxy=proxy) as resp:
                     if resp.status != 200:
@@ -141,13 +293,7 @@ class GeoLookupService:
                     data = await resp.json(content_type=None)
                 if not isinstance(data, dict) or data.get("status") != "success":
                     return None
-                location = _join_unique_geo(data.get("country"), data.get("regionName"), data.get("city"))
-                isp = str(data.get("isp") or data.get("org") or "").strip()
-                as_raw = str(data.get("as") or "").strip()
-                asn = as_raw.split(" ", 1)[0] if as_raw.upper().startswith("AS") else ""
-                if not location and not isp:
-                    return None
-                return IpGeoInfo(location=location, isp=isp, asn=asn, provider="ip-api")
+                return self._parse_ipapi_entry(data, city_name_zh=city_name_zh)
 
             if provider == "ipwho":
                 url = f"https://ipwho.is/{ip_str}"
@@ -157,7 +303,10 @@ class GeoLookupService:
                     data = await resp.json(content_type=None)
                 if not isinstance(data, dict) or not data.get("success"):
                     return None
-                location = _join_unique_geo(data.get("country"), data.get("region"), data.get("city"))
+                country = localize_country(str(data.get("country") or ""), use_zh=city_name_zh)
+                region = localize_region(str(data.get("region") or ""), use_zh=city_name_zh)
+                city = localize_city(str(data.get("city") or ""), use_zh=city_name_zh)
+                location = _join_unique_geo(country, region, city)
                 conn = data.get("connection") if isinstance(data.get("connection"), dict) else {}
                 isp = str(conn.get("isp") or conn.get("org") or "").strip()
                 asn_val = conn.get("asn")
@@ -174,7 +323,10 @@ class GeoLookupService:
                     data = await resp.json(content_type=None)
                 if not isinstance(data, dict) or data.get("bogon") or data.get("error"):
                     return None
-                location = _join_unique_geo(data.get("country"), data.get("region"), data.get("city"))
+                country = localize_country(str(data.get("country") or ""), use_zh=city_name_zh)
+                region = localize_region(str(data.get("region") or ""), use_zh=city_name_zh)
+                city = localize_city(str(data.get("city") or ""), use_zh=city_name_zh)
+                location = _join_unique_geo(country, region, city)
                 org_raw = str(data.get("org") or "").strip()
                 asn = ""
                 isp = org_raw

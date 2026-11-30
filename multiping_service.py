@@ -1,4 +1,4 @@
-"""Public API multi-node Ping client supporting Globalping API v1 and Check-Host.net."""
+"""Public API multi-node Ping, TCPing, MTR, and HTTP client (Globalping API v1 + Check-Host.net)."""
 
 from __future__ import annotations
 
@@ -8,65 +8,65 @@ from dataclasses import dataclass, field
 import re
 import time
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
 from .dns_resolver import IpVersionMode
+from .localization import COUNTRY_ZH, format_node_location
+from .mtr_probe import MtrHop
+from .route_classifier import classify_hop_route, normalize_asn, summarize_route_path
 
 MultiPingProviderMode = Literal["auto", "globalping", "check-host"]
 
 _GLOBALPING_BASE = "https://api.globalping.io/v1/measurements"
 _CHECKHOST_PING_URL = "https://check-host.net/check-ping"
+_CHECKHOST_TCP_URL = "https://check-host.net/check-tcp"
+_CHECKHOST_HTTP_URL = "https://check-host.net/check-http"
 _CHECKHOST_RESULT_URL = "https://check-host.net/check-result"
-_USER_AGENT = "astrbot-plugin-ping/1.3 (+https://github.com/x1BF52/astrbot_plugin_ping)"
+_USER_AGENT = "astrbot-plugin-ping/1.5 (+https://github.com/x1BF52/astrbot_plugin_ping)"
 
-_COUNTRY_ZH: dict[str, str] = {
-    "CN": "中国",
-    "HK": "中国香港",
-    "TW": "中国台湾",
-    "MO": "中国澳门",
-    "JP": "日本",
-    "SG": "新加坡",
-    "KR": "韩国",
-    "US": "美国",
-    "DE": "德国",
-    "GB": "英国",
-    "UK": "英国",
-    "FR": "法国",
-    "NL": "荷兰",
-    "RU": "俄罗斯",
-    "AU": "澳大利亚",
-    "CA": "加拿大",
-    "IN": "印度",
-    "BR": "巴西",
-    "CH": "瑞士",
-    "SE": "瑞典",
-    "FI": "芬兰",
-    "PL": "波兰",
-    "IT": "意大利",
-    "ES": "西班牙",
-    "TR": "土耳其",
-    "VN": "越南",
-    "TH": "泰国",
-    "MY": "马来西亚",
-    "ID": "印度尼西亚",
-    "PH": "菲律宾",
-    "ZA": "南非",
-    "AE": "阿联酋",
-}
+_COUNTRY_ZH = COUNTRY_ZH
 
-DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("HK", "JP", "SG", "US", "DE", "GB")
+DEFAULT_MULTIPING_LOCATIONS: tuple[str, ...] = ("CN", "HK", "JP", "SG", "US", "DE")
+
+_CN_LOCATION_TOKENS = frozenset(
+    {
+        "cn",
+        "china",
+        "beijing",
+        "shanghai",
+        "guangzhou",
+        "shenzhen",
+        "hangzhou",
+        "chengdu",
+        "wuhan",
+        "nanjing",
+        "chongqing",
+        "tianjin",
+        "suzhou",
+        "xi'an",
+        "xian",
+        "中国",
+        "北京",
+        "上海",
+        "广州",
+        "深圳",
+        "杭州",
+        "成都",
+    }
+)
 
 
 @dataclass
 class MultiPingNodeResult:
-    """Ping outcome from a single remote public probe node."""
+    """Ping or TCPing outcome from a single remote public probe node."""
 
     location: str
     country: str = ""
     city: str = ""
     network: str = ""
+    asn: str = ""
     resolved_ip: str = ""
     ok: bool = False
     status: str = "timeout"
@@ -81,14 +81,90 @@ class MultiPingNodeResult:
 
 @dataclass
 class MultiPingResult:
-    """Aggregated multi-node ping report from a public API provider."""
+    """Aggregated multi-node ping / TCPing report from a public API provider."""
 
     ok: bool
     status: str
     target: str
     provider: str = ""
+    port: int | None = None
     requested_locations: list[str] = field(default_factory=list)
     nodes: list[MultiPingNodeResult] = field(default_factory=list)
+    unique_ips: list[str] = field(default_factory=list)
+    report_url: str = ""
+    error_message: str = ""
+    block_reason: str = ""
+
+
+@dataclass
+class MultiMtrNodeResult:
+    """MTR route trace outcome from one remote probe node."""
+
+    location: str
+    country: str = ""
+    city: str = ""
+    network: str = ""
+    asn: str = ""
+    resolved_ip: str = ""
+    ok: bool = False
+    status: str = "timeout"
+    reached_target: bool = False
+    hops: list[MtrHop] = field(default_factory=list)
+    route_summary: str = ""
+    error_message: str = ""
+
+
+@dataclass
+class MultiMtrResult:
+    """Aggregated multi-node MTR report from Globalping."""
+
+    ok: bool
+    status: str
+    target: str
+    provider: str = "globalping"
+    port: int | None = None
+    probes_per_hop: int = 3
+    requested_locations: list[str] = field(default_factory=list)
+    nodes: list[MultiMtrNodeResult] = field(default_factory=list)
+    unique_ips: list[str] = field(default_factory=list)
+    error_message: str = ""
+    block_reason: str = ""
+
+
+@dataclass
+class MultiHttpNodeResult:
+    """HTTP/HTTPS probe timing & status outcome from a single remote node."""
+
+    location: str
+    country: str = ""
+    city: str = ""
+    network: str = ""
+    asn: str = ""
+    resolved_ip: str = ""
+    ok: bool = False
+    status: str = "timeout"
+    status_code: int | None = None
+    status_text: str = ""
+    dns_ms: float | None = None
+    tcp_ms: float | None = None
+    tls_ms: float | None = None
+    ttfb_ms: float | None = None
+    download_ms: float | None = None
+    total_ms: float | None = None
+    error_message: str = ""
+
+
+@dataclass
+class MultiHttpResult:
+    """Aggregated multi-node HTTP/HTTPS probe report."""
+
+    ok: bool
+    status: str
+    target: str
+    url: str
+    provider: str = ""
+    requested_locations: list[str] = field(default_factory=list)
+    nodes: list[MultiHttpNodeResult] = field(default_factory=list)
     unique_ips: list[str] = field(default_factory=list)
     report_url: str = ""
     error_message: str = ""
@@ -111,13 +187,8 @@ def parse_location_list(raw: Any) -> list[str]:
     return items
 
 
-def _format_node_location(country: str, city: str) -> str:
-    cc = (country or "").strip().upper()
-    country_label = _COUNTRY_ZH.get(cc, country.strip() if country else "")
-    city_clean = (city or "").strip()
-    if country_label and city_clean and city_clean.lower() != country_label.lower():
-        return f"{country_label}·{city_clean}"
-    return country_label or city_clean or "未知节点"
+def _format_node_location(country: str, city: str, *, city_name_zh: bool = True) -> str:
+    return format_node_location(country, city, city_name_zh=city_name_zh)
 
 
 def _sort_nodes(nodes: list[MultiPingNodeResult]) -> list[MultiPingNodeResult]:
@@ -131,16 +202,55 @@ def _sort_nodes(nodes: list[MultiPingNodeResult]) -> list[MultiPingNodeResult]:
     )
 
 
-def _collect_unique_ips(nodes: list[MultiPingNodeResult]) -> list[str]:
+def _sort_http_nodes(nodes: list[MultiHttpNodeResult]) -> list[MultiHttpNodeResult]:
+    return sorted(
+        nodes,
+        key=lambda n: (
+            0 if (n.ok and n.total_ms is not None) else 1,
+            n.total_ms if n.total_ms is not None else 1e9,
+            n.location,
+        ),
+    )
+
+
+def _collect_unique_ips(nodes: list[Any]) -> list[str]:
     ips: list[str] = []
     for node in nodes:
-        if node.resolved_ip and node.resolved_ip not in ips:
-            ips.append(node.resolved_ip)
+        ip_val = getattr(node, "resolved_ip", "")
+        if ip_val and ip_val not in ips:
+            ips.append(ip_val)
     return ips
 
 
+def _extract_probe_meta(probe: dict[str, Any]) -> tuple[str, str, str, str]:
+    country = str(probe.get("country") or "").strip()
+    city = str(probe.get("city") or "").strip()
+    network = str(probe.get("network") or "").strip()
+    asn_raw = probe.get("asn")
+    asn_label = f"AS{asn_raw}" if asn_raw else ""
+    return country, city, network, asn_label
+
+
+def _extract_checkhost_meta(meta: Any) -> tuple[str, str, str]:
+    country = ""
+    city = ""
+    network = ""
+    if isinstance(meta, list):
+        cc = str(meta[0] or "").strip().upper() if len(meta) > 0 else ""
+        country = cc or (str(meta[1] or "").strip() if len(meta) > 1 else "")
+        city = str(meta[2] or "").strip() if len(meta) > 2 else ""
+        network = str(meta[4] or "").strip() if len(meta) > 4 else ""
+    return country, city, network
+
+
+def _parse_float(val: Any) -> float | None:
+    if isinstance(val, int | float):
+        return round(float(val), 2)
+    return None
+
+
 def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]:
-    """Parse Globalping v1 measurement JSON into structured MultiPingNodeResult list."""
+    """Parse Globalping v1 ping measurement JSON into structured MultiPingNodeResult list."""
     raw_results = data.get("results")
     if not isinstance(raw_results, list):
         return []
@@ -152,12 +262,7 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
         probe = entry.get("probe") if isinstance(entry.get("probe"), dict) else {}
         res = entry.get("result") if isinstance(entry.get("result"), dict) else {}
 
-        country = str(probe.get("country") or "").strip()
-        city = str(probe.get("city") or "").strip()
-        network = str(probe.get("network") or "").strip()
-        asn = probe.get("asn")
-        net_label = f"{network} (AS{asn})" if (network and asn) else (network or (f"AS{asn}" if asn else ""))
-
+        country, city, network, asn_label = _extract_probe_meta(probe)
         resolved_ip = str(res.get("resolvedAddress") or "").strip()
         res_status = str(res.get("status") or "").strip().lower()
         stats = res.get("stats") if isinstance(res.get("stats"), dict) else {}
@@ -220,7 +325,8 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
                 location=_format_node_location(country, city),
                 country=country,
                 city=city,
-                network=net_label,
+                network=network,
+                asn=asn_label,
                 resolved_ip=resolved_ip,
                 ok=ok,
                 status=node_status,
@@ -236,23 +342,161 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
     return _sort_nodes(nodes)
 
 
+def parse_globalping_mtr_response(data: dict[str, Any]) -> list[MultiMtrNodeResult]:
+    """Parse Globalping v1 MTR measurement JSON into structured MultiMtrNodeResult list."""
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list):
+        return []
+
+    nodes: list[MultiMtrNodeResult] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            continue
+        probe = entry.get("probe") if isinstance(entry.get("probe"), dict) else {}
+        res = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+
+        country, city, network, asn_label = _extract_probe_meta(probe)
+        resolved_ip = str(res.get("resolvedAddress") or "").strip()
+        res_status = str(res.get("status") or "").strip().lower()
+        raw_hops = res.get("hops") if isinstance(res.get("hops"), list) else []
+
+        hops: list[MtrHop] = []
+        reached = False
+        for idx, h in enumerate(raw_hops, start=1):
+            if not isinstance(h, dict):
+                continue
+            hop_ip = str(h.get("resolvedAddress") or "").strip()
+            asn_list = h.get("asn")
+            hop_asn = ""
+            if isinstance(asn_list, list) and asn_list:
+                hop_asn = normalize_asn(asn_list[0])
+            elif isinstance(asn_list, int | str):
+                hop_asn = normalize_asn(asn_list)
+
+            stats = h.get("stats") if isinstance(h.get("stats"), dict) else {}
+            total = int(stats.get("total") or 0)
+            rcv = int(stats.get("rcv") or 0)
+            loss_raw = stats.get("loss")
+            loss_pct = (
+                round(float(loss_raw), 1)
+                if loss_raw is not None
+                else (round(((total - rcv) / total) * 100.0, 1) if total > 0 else 100.0)
+            )
+            route_tag = classify_hop_route(hop_ip, hop_asn) if hop_ip else ""
+            hop_obj = MtrHop(
+                hop=idx,
+                ip=hop_ip,
+                sent=total,
+                received=rcv,
+                loss_pct=loss_pct,
+                avg_ms=_parse_float(stats.get("avg")),
+                best_ms=_parse_float(stats.get("min")),
+                worst_ms=_parse_float(stats.get("max")),
+                stdev_ms=_parse_float(stats.get("stDev")),
+                asn=hop_asn,
+                route_tag=route_tag,
+            )
+            hops.append(hop_obj)
+            if hop_ip and resolved_ip and hop_ip == resolved_ip and rcv > 0:
+                reached = True
+
+        any_reply = any(h.received > 0 for h in hops)
+        ok = res_status == "finished" and any_reply
+        node_status = "ok" if (ok and reached) else ("partial" if ok else "failed")
+        err_msg = ""
+        if not ok:
+            raw_out = str(res.get("rawOutput") or "").strip().splitlines()
+            err_msg = (raw_out[0][:80] if raw_out else "") or f"节点状态: {res_status or 'failed'}"
+
+        nodes.append(
+            MultiMtrNodeResult(
+                location=_format_node_location(country, city),
+                country=country,
+                city=city,
+                network=network,
+                asn=asn_label,
+                resolved_ip=resolved_ip,
+                ok=ok,
+                status=node_status,
+                reached_target=reached,
+                hops=hops,
+                route_summary=summarize_route_path([h.route_tag for h in hops]),
+                error_message=err_msg,
+            )
+        )
+    return nodes
+
+
+def parse_globalping_http_response(data: dict[str, Any]) -> list[MultiHttpNodeResult]:
+    """Parse Globalping v1 HTTP measurement JSON into structured MultiHttpNodeResult list."""
+    raw_results = data.get("results")
+    if not isinstance(raw_results, list):
+        return []
+
+    nodes: list[MultiHttpNodeResult] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            continue
+        probe = entry.get("probe") if isinstance(entry.get("probe"), dict) else {}
+        res = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+
+        country, city, network, asn_label = _extract_probe_meta(probe)
+        resolved_ip = str(res.get("resolvedAddress") or "").strip()
+        res_status = str(res.get("status") or "").strip().lower()
+        status_code_raw = res.get("statusCode")
+        status_code = int(status_code_raw) if isinstance(status_code_raw, int) else None
+        status_text = str(res.get("statusCodeName") or "").strip()
+        timings = res.get("timings") if isinstance(res.get("timings"), dict) else {}
+
+        dns_ms = _parse_float(timings.get("dns"))
+        tcp_ms = _parse_float(timings.get("tcp"))
+        tls_ms = _parse_float(timings.get("tls"))
+        ttfb_ms = _parse_float(timings.get("firstByte"))
+        download_ms = _parse_float(timings.get("download"))
+        total_ms = _parse_float(timings.get("total"))
+
+        if res_status == "finished" and status_code is not None:
+            ok = True
+            node_status = "ok"
+            err_msg = ""
+        else:
+            ok = False
+            node_status = "failed"
+            raw_out = str(res.get("rawOutput") or "").strip().splitlines()
+            err_msg = (raw_out[0][:80] if raw_out else "") or f"请求失败 ({res_status or 'failed'})"
+
+        nodes.append(
+            MultiHttpNodeResult(
+                location=_format_node_location(country, city),
+                country=country,
+                city=city,
+                network=network,
+                asn=asn_label,
+                resolved_ip=resolved_ip,
+                ok=ok,
+                status=node_status,
+                status_code=status_code,
+                status_text=status_text,
+                dns_ms=dns_ms,
+                tcp_ms=tcp_ms,
+                tls_ms=tls_ms,
+                ttfb_ms=ttfb_ms,
+                download_ms=download_ms,
+                total_ms=total_ms,
+                error_message=err_msg,
+            )
+        )
+    return _sort_http_nodes(nodes)
+
+
 def parse_checkhost_results(
     nodes_meta: dict[str, Any],
     results_map: dict[str, Any],
 ) -> list[MultiPingNodeResult]:
-    """Parse Check-Host.net /check-result JSON into structured MultiPingNodeResult list."""
+    """Parse Check-Host.net /check-result JSON for ping or tcp checks."""
     nodes: list[MultiPingNodeResult] = []
     for node_id, meta in nodes_meta.items():
-        country = ""
-        city = ""
-        network = ""
-        if isinstance(meta, list):
-            cc = str(meta[0] or "").strip().upper() if len(meta) > 0 else ""
-            country = cc or (str(meta[1] or "").strip() if len(meta) > 1 else "")
-            city = str(meta[2] or "").strip() if len(meta) > 2 else ""
-            asn = str(meta[4] or "").strip() if len(meta) > 4 else ""
-            network = asn
-
+        country, city, network = _extract_checkhost_meta(meta)
         raw_val = results_map.get(node_id)
         if raw_val is None:
             nodes.append(
@@ -266,6 +510,57 @@ def parse_checkhost_results(
                     error_message="节点响应超时",
                 )
             )
+            continue
+
+        # Check-Host TCP result structure: [{"time": 0.03, "address": "1.2.3.4"}] or [{"error": "..."}]
+        if isinstance(raw_val, list) and raw_val and isinstance(raw_val[0], dict):
+            tcp_entry = raw_val[0]
+            if tcp_entry.get("error") is not None:
+                nodes.append(
+                    MultiPingNodeResult(
+                        location=_format_node_location(country, city),
+                        country=country,
+                        city=city,
+                        network=network,
+                        ok=False,
+                        status="failed",
+                        error_message=str(tcp_entry.get("error") or "连接失败")[:60],
+                    )
+                )
+            else:
+                rtt_sec = tcp_entry.get("time")
+                resolved_ip = str(tcp_entry.get("address") or "").strip()
+                if isinstance(rtt_sec, int | float):
+                    rtt_ms = max(0.01, round(float(rtt_sec) * 1000.0, 2))
+                    nodes.append(
+                        MultiPingNodeResult(
+                            location=_format_node_location(country, city),
+                            country=country,
+                            city=city,
+                            network=network,
+                            resolved_ip=resolved_ip,
+                            ok=True,
+                            status="ok",
+                            sent=1,
+                            received=1,
+                            loss_pct=0.0,
+                            min_ms=rtt_ms,
+                            avg_ms=rtt_ms,
+                            max_ms=rtt_ms,
+                        )
+                    )
+                else:
+                    nodes.append(
+                        MultiPingNodeResult(
+                            location=_format_node_location(country, city),
+                            country=country,
+                            city=city,
+                            network=network,
+                            ok=False,
+                            status="timeout",
+                            error_message="节点响应异常",
+                        )
+                    )
             continue
 
         # Check-Host ping result structure: [[["OK", 0.044, "93.184.216.34"], ...]] or [[null]]
@@ -349,8 +644,96 @@ def parse_checkhost_results(
     return _sort_nodes(nodes)
 
 
+def parse_checkhost_http_results(
+    nodes_meta: dict[str, Any],
+    results_map: dict[str, Any],
+) -> list[MultiHttpNodeResult]:
+    """Parse Check-Host.net /check-result JSON for HTTP checks."""
+    nodes: list[MultiHttpNodeResult] = []
+    for node_id, meta in nodes_meta.items():
+        country, city, network = _extract_checkhost_meta(meta)
+        raw_val = results_map.get(node_id)
+        if raw_val is None:
+            nodes.append(
+                MultiHttpNodeResult(
+                    location=_format_node_location(country, city),
+                    country=country,
+                    city=city,
+                    network=network,
+                    ok=False,
+                    status="timeout",
+                    error_message="节点响应超时",
+                )
+            )
+            continue
+
+        # Check-Host HTTP structure: [[1, 0.13, "OK", "200", "94.242.206.94"]]
+        entry: list[Any] = []
+        if isinstance(raw_val, list) and raw_val and isinstance(raw_val[0], list):
+            entry = raw_val[0]
+        if not entry:
+            nodes.append(
+                MultiHttpNodeResult(
+                    location=_format_node_location(country, city),
+                    country=country,
+                    city=city,
+                    network=network,
+                    ok=False,
+                    status="failed",
+                    error_message="HTTP 请求失败",
+                )
+            )
+            continue
+
+        flag = entry[0]
+        total_sec = entry[1] if len(entry) > 1 else None
+        msg = str(entry[2] or "").strip() if len(entry) > 2 else ""
+        code_raw = entry[3] if len(entry) > 3 else None
+        ip_val = str(entry[4] or "").strip() if len(entry) > 4 and entry[4] else ""
+
+        status_code: int | None = None
+        if code_raw is not None and str(code_raw).isdigit():
+            status_code = int(str(code_raw))
+        total_ms = (
+            max(0.01, round(float(total_sec) * 1000.0, 2))
+            if isinstance(total_sec, int | float)
+            else None
+        )
+
+        if (flag == 1 or status_code is not None) and total_ms is not None:
+            nodes.append(
+                MultiHttpNodeResult(
+                    location=_format_node_location(country, city),
+                    country=country,
+                    city=city,
+                    network=network,
+                    resolved_ip=ip_val,
+                    ok=True,
+                    status="ok",
+                    status_code=status_code,
+                    status_text=msg,
+                    total_ms=total_ms,
+                )
+            )
+        else:
+            nodes.append(
+                MultiHttpNodeResult(
+                    location=_format_node_location(country, city),
+                    country=country,
+                    city=city,
+                    network=network,
+                    resolved_ip=ip_val,
+                    ok=False,
+                    status="failed",
+                    status_code=status_code,
+                    error_message=msg or "连接失败",
+                )
+            )
+    return _sort_http_nodes(nodes)
+
+
 class MultiPingService:
-    """Async public API client for distributed multi-node Ping (Globalping + Check-Host)."""
+    """Async public API client for distributed multi-node Ping, TCPing, MTR, and HTTP."""
 
     def __init__(
         self,
@@ -358,108 +741,56 @@ class MultiPingService:
     ) -> None:
         self._get_session = session_getter
 
-    async def execute(
+    # ------------------------------------------------------------------
+    # Shared Globalping & Check-Host runners
+    # ------------------------------------------------------------------
+    async def _run_globalping_measurement(
         self,
-        target: str,
         *,
-        provider: MultiPingProviderMode = "auto",
-        ip_version: IpVersionMode = "auto",
-        packets: int = 3,
-        node_count: int = 6,
-        locations: list[str] | None = None,
-        timeout_seconds: int = 20,
-        proxy: str = "",
-        globalping_token: str = "",
-    ) -> MultiPingResult:
-        """Execute a distributed ping using Globalping API v1 and/or Check-Host.net."""
-        prov = (provider or "auto").strip().lower()
-        chain: tuple[str, ...]
-        if prov == "globalping":
-            chain = ("globalping",)
-        elif prov == "check-host":
-            chain = ("check-host",)
-        else:
-            chain = ("globalping", "check-host")
-
-        safe_packets = max(1, min(int(packets), 5))
-        safe_nodes = max(1, min(int(node_count), 12))
-        safe_timeout = max(5, min(int(timeout_seconds), 45))
-        req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
-
-        errors: list[str] = []
-        for name in chain:
-            if name == "globalping":
-                res = await self._run_globalping(
-                    target,
-                    ip_version=ip_version,
-                    packets=safe_packets,
-                    node_count=safe_nodes,
-                    locations=req_locs,
-                    timeout_seconds=safe_timeout,
-                    proxy=proxy,
-                    token=globalping_token,
-                )
-            else:
-                res = await self._run_checkhost(
-                    target,
-                    node_count=safe_nodes,
-                    timeout_seconds=safe_timeout,
-                    proxy=proxy,
-                )
-
-            if res.nodes or res.ok:
-                return res
-            if res.error_message:
-                errors.append(f"{name}: {res.error_message}")
-
-        return MultiPingResult(
-            ok=False,
-            status="error",
-            target=target,
-            provider=prov,
-            requested_locations=req_locs,
-            error_message="；".join(errors) if errors else "公共多节点 Ping API 请求失败，请稍后重试。",
-        )
-
-    async def _run_globalping(
-        self,
+        meas_type: str,
         target: str,
-        *,
-        ip_version: IpVersionMode,
-        packets: int,
+        meas_opts: dict[str, Any],
         node_count: int,
         locations: list[str],
         timeout_seconds: int,
         proxy: str,
         token: str,
-    ) -> MultiPingResult:
+    ) -> tuple[dict[str, Any], list[str], str]:
+        """Create and poll a Globalping measurement; returns (raw_data, used_locs, error_msg)."""
         session = await self._get_session()
         proxy_arg = proxy.strip() or None
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
+            "User-Agent": _USER_AGENT,
+        }
+        poll_headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip, deflate",
             "User-Agent": _USER_AGENT,
         }
         if token.strip():
-            headers["Authorization"] = f"Bearer {token.strip()}"
-
-        meas_opts: dict[str, Any] = {"packets": packets}
-        if ip_version == "v4":
-            meas_opts["ipVersion"] = 4
-        elif ip_version == "v6":
-            meas_opts["ipVersion"] = 6
+            auth_val = f"Bearer {token.strip()}"
+            headers["Authorization"] = auth_val
+            poll_headers["Authorization"] = auth_val
 
         def _make_payload(locs: list[str]) -> dict[str, Any]:
             if locs:
+                selected = locs[:node_count]
+                base, rem = divmod(node_count, len(selected))
+                loc_objs = [
+                    {"magic": loc, "limit": base + (1 if idx < rem else 0)}
+                    for idx, loc in enumerate(selected)
+                ]
                 return {
-                    "type": "ping",
+                    "type": meas_type,
                     "target": target,
-                    "locations": [{"magic": loc} for loc in locs[:node_count]],
-                    "limit": max(node_count, len(locs[:node_count])),
+                    "locations": loc_objs,
                     "measurementOptions": meas_opts,
                 }
             return {
-                "type": "ping",
+                "type": meas_type,
                 "target": target,
                 "locations": [{"magic": "world"}],
                 "limit": node_count,
@@ -470,13 +801,19 @@ class MultiPingService:
         measurement_id = ""
         used_locs = list(locations)
 
-        # Try with requested locations first; if 422 (no matching probes) and default locs were used, retry world
-        payloads_to_try = [_make_payload(used_locs)]
+        payloads_to_try: list[tuple[list[str], dict[str, Any]]] = [
+            (used_locs, _make_payload(used_locs))
+        ]
         if used_locs:
-            payloads_to_try.append(_make_payload([]))
+            non_cn_locs = [
+                loc for loc in used_locs if loc.strip().lower() not in _CN_LOCATION_TOKENS
+            ]
+            if non_cn_locs and len(non_cn_locs) < len(used_locs):
+                payloads_to_try.append((non_cn_locs, _make_payload(non_cn_locs)))
+            payloads_to_try.append(([], _make_payload([])))
 
         last_err = ""
-        for idx, payload in enumerate(payloads_to_try):
+        for idx, (candidate_locs, payload) in enumerate(payloads_to_try):
             remaining = deadline - time.monotonic()
             if remaining <= 1.0:
                 last_err = "请求 Globalping API 超时"
@@ -493,8 +830,7 @@ class MultiPingService:
                     body = await resp.json(content_type=None)
                     if resp.status in {200, 202} and isinstance(body, dict) and body.get("id"):
                         measurement_id = str(body["id"])
-                        if idx == 1:
-                            used_locs = []
+                        used_locs = candidate_locs
                         break
                     err_obj = body.get("error") if isinstance(body, dict) else None
                     err_msg = (
@@ -503,7 +839,7 @@ class MultiPingService:
                     if resp.status == 429:
                         last_err = "Globalping API 触发速率限制 (HTTP 429)"
                         break
-                    if resp.status == 422 and idx == 0 and len(payloads_to_try) > 1:
+                    if resp.status == 422 and idx + 1 < len(payloads_to_try):
                         last_err = err_msg or "指定地区暂无在线节点"
                         continue
                     last_err = err_msg or f"Globalping 返回 HTTP {resp.status}"
@@ -513,16 +849,8 @@ class MultiPingService:
                 break
 
         if not measurement_id:
-            return MultiPingResult(
-                ok=False,
-                status="error",
-                target=target,
-                provider="globalping",
-                requested_locations=used_locs,
-                error_message=last_err or "创建 Globalping 探测任务失败。",
-            )
+            return {}, used_locs, last_err or "创建 Globalping 探测任务失败。"
 
-        # Poll measurement results
         poll_url = f"{_GLOBALPING_BASE}/{measurement_id}"
         last_data: dict[str, Any] = {}
         while True:
@@ -534,7 +862,7 @@ class MultiPingService:
             try:
                 async with session.get(
                     poll_url,
-                    headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+                    headers=poll_headers,
                     timeout=req_timeout,
                     proxy=proxy_arg,
                 ) as resp:
@@ -548,38 +876,18 @@ class MultiPingService:
             except Exception:
                 continue
 
-        nodes = parse_globalping_response(last_data)
-        if not nodes:
-            return MultiPingResult(
-                ok=False,
-                status="timeout",
-                target=target,
-                provider="globalping",
-                requested_locations=used_locs,
-                error_message="等待 Globalping 多节点结果超时，未获取到探测数据。",
-            )
+        return last_data, used_locs, ""
 
-        any_ok = any(n.ok for n in nodes)
-        all_ok = all(n.ok for n in nodes)
-        status = "ok" if all_ok else ("partial" if any_ok else "timeout")
-        return MultiPingResult(
-            ok=any_ok,
-            status=status,
-            target=target,
-            provider="globalping",
-            requested_locations=used_locs,
-            nodes=nodes,
-            unique_ips=_collect_unique_ips(nodes),
-        )
-
-    async def _run_checkhost(
+    async def _run_checkhost_measurement(
         self,
-        target: str,
         *,
+        endpoint: str,
+        host_arg: str,
         node_count: int,
         timeout_seconds: int,
         proxy: str,
-    ) -> MultiPingResult:
+    ) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+        """Run a Check-Host measurement; returns (nodes_meta, results_map, report_url, error_msg)."""
         session = await self._get_session()
         proxy_arg = proxy.strip() or None
         headers = {
@@ -588,7 +896,7 @@ class MultiPingService:
         }
         deadline = time.monotonic() + float(timeout_seconds)
 
-        init_url = f"{_CHECKHOST_PING_URL}?host={quote(target, safe='')}&max_nodes={node_count}"
+        init_url = f"{endpoint}?host={quote(host_arg, safe='')}&max_nodes={node_count}"
         req_timeout = aiohttp.ClientTimeout(total=min(8.0, float(timeout_seconds)))
         try:
             async with session.get(
@@ -598,52 +906,22 @@ class MultiPingService:
                 proxy=proxy_arg,
             ) as resp:
                 if resp.status == 429:
-                    return MultiPingResult(
-                        ok=False,
-                        status="error",
-                        target=target,
-                        provider="check-host",
-                        error_message="Check-Host API 触发速率限制 (HTTP 429)",
-                    )
+                    return {}, {}, "", "Check-Host API 触发速率限制 (HTTP 429)"
                 if resp.status != 200:
-                    return MultiPingResult(
-                        ok=False,
-                        status="error",
-                        target=target,
-                        provider="check-host",
-                        error_message=f"Check-Host 返回 HTTP {resp.status}",
-                    )
+                    return {}, {}, "", f"Check-Host 返回 HTTP {resp.status}"
                 init_data = await resp.json(content_type=None)
         except Exception as exc:
-            return MultiPingResult(
-                ok=False,
-                status="error",
-                target=target,
-                provider="check-host",
-                error_message=f"连接 Check-Host 失败：{exc}",
-            )
+            return {}, {}, "", f"连接 Check-Host 失败：{exc}"
 
         if not isinstance(init_data, dict) or not init_data.get("ok") or not init_data.get("request_id"):
             err_detail = str(init_data.get("error") or "") if isinstance(init_data, dict) else ""
-            return MultiPingResult(
-                ok=False,
-                status="error",
-                target=target,
-                provider="check-host",
-                error_message=err_detail or "Check-Host 创建多节点探测失败。",
-            )
+            return {}, {}, "", err_detail or "Check-Host 创建探测任务失败。"
 
         request_id = str(init_data["request_id"])
         report_url = str(init_data.get("permanent_link") or "")
         nodes_meta = init_data.get("nodes") if isinstance(init_data.get("nodes"), dict) else {}
         if not nodes_meta:
-            return MultiPingResult(
-                ok=False,
-                status="error",
-                target=target,
-                provider="check-host",
-                error_message="Check-Host 未分配可用探测节点。",
-            )
+            return {}, {}, report_url, "Check-Host 未分配可用探测节点。"
 
         result_url = f"{_CHECKHOST_RESULT_URL}/{request_id}"
         last_results: dict[str, Any] = {}
@@ -672,26 +950,387 @@ class MultiPingService:
             except Exception:
                 continue
 
-        nodes = parse_checkhost_results(nodes_meta, last_results)
+        return nodes_meta, last_results, report_url, ""
+
+    # ------------------------------------------------------------------
+    # Public execution APIs
+    # ------------------------------------------------------------------
+    async def execute(
+        self,
+        target: str,
+        *,
+        provider: MultiPingProviderMode = "auto",
+        ip_version: IpVersionMode = "auto",
+        packets: int = 4,
+        node_count: int = 6,
+        locations: list[str] | None = None,
+        port: int | None = None,
+        timeout_seconds: int = 20,
+        proxy: str = "",
+        globalping_token: str = "",
+    ) -> MultiPingResult:
+        """Execute distributed Ping or TCPing using Globalping API v1 and/or Check-Host.net."""
+        prov = (provider or "auto").strip().lower()
+        chain: tuple[str, ...]
+        if prov == "globalping":
+            chain = ("globalping",)
+        elif prov == "check-host":
+            chain = ("check-host",)
+        else:
+            chain = ("globalping", "check-host")
+
+        safe_packets = max(1, min(int(packets), 5))
+        safe_nodes = max(1, min(int(node_count), 12))
+        safe_timeout = max(5, min(int(timeout_seconds), 45))
+        req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
+
+        errors: list[str] = []
+        for name in chain:
+            if name == "globalping":
+                meas_opts: dict[str, Any] = {"packets": safe_packets}
+                if port is not None:
+                    meas_opts["protocol"] = "TCP"
+                    meas_opts["port"] = int(port)
+                if ip_version == "v4":
+                    meas_opts["ipVersion"] = 4
+                elif ip_version == "v6":
+                    meas_opts["ipVersion"] = 6
+
+                data, used_locs, err_msg = await self._run_globalping_measurement(
+                    meas_type="ping",
+                    target=target,
+                    meas_opts=meas_opts,
+                    node_count=safe_nodes,
+                    locations=req_locs,
+                    timeout_seconds=safe_timeout,
+                    proxy=proxy,
+                    token=globalping_token,
+                )
+                if err_msg:
+                    res = MultiPingResult(
+                        ok=False,
+                        status="error",
+                        target=target,
+                        provider="globalping",
+                        port=port,
+                        requested_locations=used_locs,
+                        error_message=err_msg,
+                    )
+                else:
+                    nodes = parse_globalping_response(data)
+                    if not nodes:
+                        res = MultiPingResult(
+                            ok=False,
+                            status="timeout",
+                            target=target,
+                            provider="globalping",
+                            port=port,
+                            requested_locations=used_locs,
+                            error_message="等待 Globalping 多节点结果超时，未获取到探测数据。",
+                        )
+                    else:
+                        any_ok = any(n.ok for n in nodes)
+                        all_ok = all(n.ok for n in nodes)
+                        res = MultiPingResult(
+                            ok=any_ok,
+                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            target=target,
+                            provider="globalping",
+                            port=port,
+                            requested_locations=used_locs,
+                            nodes=nodes,
+                            unique_ips=_collect_unique_ips(nodes),
+                        )
+            else:
+                endpoint = _CHECKHOST_TCP_URL if port is not None else _CHECKHOST_PING_URL
+                host_arg = f"{target}:{int(port)}" if port is not None else target
+                nodes_meta, last_results, report_url, err_msg = await self._run_checkhost_measurement(
+                    endpoint=endpoint,
+                    host_arg=host_arg,
+                    node_count=safe_nodes,
+                    timeout_seconds=safe_timeout,
+                    proxy=proxy,
+                )
+                if err_msg:
+                    res = MultiPingResult(
+                        ok=False,
+                        status="error",
+                        target=target,
+                        provider="check-host",
+                        port=port,
+                        report_url=report_url,
+                        error_message=err_msg,
+                    )
+                else:
+                    nodes = parse_checkhost_results(nodes_meta, last_results)
+                    if not nodes:
+                        res = MultiPingResult(
+                            ok=False,
+                            status="timeout",
+                            target=target,
+                            provider="check-host",
+                            port=port,
+                            report_url=report_url,
+                            error_message="等待 Check-Host 多节点结果超时。",
+                        )
+                    else:
+                        any_ok = any(n.ok for n in nodes)
+                        all_ok = all(n.ok for n in nodes)
+                        res = MultiPingResult(
+                            ok=any_ok,
+                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            target=target,
+                            provider="check-host",
+                            port=port,
+                            nodes=nodes,
+                            unique_ips=_collect_unique_ips(nodes),
+                            report_url=report_url,
+                        )
+
+            if res.nodes or res.ok:
+                return res
+            if res.error_message:
+                errors.append(f"{name}: {res.error_message}")
+
+        return MultiPingResult(
+            ok=False,
+            status="error",
+            target=target,
+            provider=prov,
+            port=port,
+            requested_locations=req_locs,
+            error_message="；".join(errors) if errors else "公共多节点 Ping API 请求失败，请稍后重试。",
+        )
+
+    async def execute_mtr(
+        self,
+        target: str,
+        *,
+        ip_version: IpVersionMode = "auto",
+        packets: int = 3,
+        node_count: int = 3,
+        locations: list[str] | None = None,
+        port: int | None = None,
+        timeout_seconds: int = 25,
+        proxy: str = "",
+        globalping_token: str = "",
+    ) -> MultiMtrResult:
+        """Execute distributed MTR via Globalping API v1."""
+        safe_packets = max(1, min(int(packets), 5))
+        safe_nodes = max(1, min(int(node_count), 6))
+        safe_timeout = max(5, min(int(timeout_seconds), 45))
+        req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
+
+        meas_opts: dict[str, Any] = {"packets": safe_packets}
+        if port is not None:
+            meas_opts["protocol"] = "TCP"
+            meas_opts["port"] = int(port)
+        else:
+            meas_opts["protocol"] = "ICMP"
+        if ip_version == "v4":
+            meas_opts["ipVersion"] = 4
+        elif ip_version == "v6":
+            meas_opts["ipVersion"] = 6
+
+        data, used_locs, err_msg = await self._run_globalping_measurement(
+            meas_type="mtr",
+            target=target,
+            meas_opts=meas_opts,
+            node_count=safe_nodes,
+            locations=req_locs,
+            timeout_seconds=safe_timeout,
+            proxy=proxy,
+            token=globalping_token,
+        )
+        if err_msg:
+            return MultiMtrResult(
+                ok=False,
+                status="error",
+                target=target,
+                port=port,
+                probes_per_hop=safe_packets,
+                requested_locations=used_locs,
+                error_message=err_msg,
+            )
+
+        nodes = parse_globalping_mtr_response(data)
         if not nodes:
-            return MultiPingResult(
+            return MultiMtrResult(
                 ok=False,
                 status="timeout",
                 target=target,
-                provider="check-host",
-                report_url=report_url,
-                error_message="等待 Check-Host 多节点结果超时。",
+                port=port,
+                probes_per_hop=safe_packets,
+                requested_locations=used_locs,
+                error_message="等待 Globalping 多节点 MTR 结果超时。",
             )
 
         any_ok = any(n.ok for n in nodes)
         all_ok = all(n.ok for n in nodes)
-        status = "ok" if all_ok else ("partial" if any_ok else "timeout")
-        return MultiPingResult(
+        return MultiMtrResult(
             ok=any_ok,
-            status=status,
+            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
             target=target,
-            provider="check-host",
+            port=port,
+            probes_per_hop=safe_packets,
+            requested_locations=used_locs,
             nodes=nodes,
             unique_ips=_collect_unique_ips(nodes),
-            report_url=report_url,
+        )
+
+    async def execute_http(
+        self,
+        url_str: str,
+        *,
+        provider: MultiPingProviderMode = "auto",
+        ip_version: IpVersionMode = "auto",
+        node_count: int = 6,
+        locations: list[str] | None = None,
+        timeout_seconds: int = 20,
+        proxy: str = "",
+        globalping_token: str = "",
+    ) -> MultiHttpResult:
+        """Execute distributed HTTP/HTTPS timing probe via Globalping and/or Check-Host."""
+        parsed = urlsplit(url_str)
+        host = parsed.hostname or ""
+        scheme = (parsed.scheme or "https").upper()
+        if scheme not in {"HTTP", "HTTPS"}:
+            scheme = "HTTPS"
+        port = parsed.port or (443 if scheme == "HTTPS" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        prov = (provider or "auto").strip().lower()
+        chain: tuple[str, ...]
+        if prov == "globalping":
+            chain = ("globalping",)
+        elif prov == "check-host":
+            chain = ("check-host",)
+        else:
+            chain = ("globalping", "check-host")
+
+        safe_nodes = max(1, min(int(node_count), 12))
+        safe_timeout = max(5, min(int(timeout_seconds), 45))
+        req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
+
+        errors: list[str] = []
+        for name in chain:
+            if name == "globalping":
+                meas_opts: dict[str, Any] = {
+                    "protocol": scheme,
+                    "port": port,
+                    "request": {
+                        "method": "GET",
+                        "path": path,
+                        "host": host,
+                    },
+                }
+                if ip_version == "v4":
+                    meas_opts["ipVersion"] = 4
+                elif ip_version == "v6":
+                    meas_opts["ipVersion"] = 6
+
+                data, used_locs, err_msg = await self._run_globalping_measurement(
+                    meas_type="http",
+                    target=host,
+                    meas_opts=meas_opts,
+                    node_count=safe_nodes,
+                    locations=req_locs,
+                    timeout_seconds=safe_timeout,
+                    proxy=proxy,
+                    token=globalping_token,
+                )
+                if err_msg:
+                    res = MultiHttpResult(
+                        ok=False,
+                        status="error",
+                        target=host,
+                        url=url_str,
+                        provider="globalping",
+                        requested_locations=used_locs,
+                        error_message=err_msg,
+                    )
+                else:
+                    nodes = parse_globalping_http_response(data)
+                    if not nodes:
+                        res = MultiHttpResult(
+                            ok=False,
+                            status="timeout",
+                            target=host,
+                            url=url_str,
+                            provider="globalping",
+                            requested_locations=used_locs,
+                            error_message="等待 Globalping HTTP 探测结果超时。",
+                        )
+                    else:
+                        any_ok = any(n.ok for n in nodes)
+                        all_ok = all(n.ok for n in nodes)
+                        res = MultiHttpResult(
+                            ok=any_ok,
+                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            target=host,
+                            url=url_str,
+                            provider="globalping",
+                            requested_locations=used_locs,
+                            nodes=nodes,
+                            unique_ips=_collect_unique_ips(nodes),
+                        )
+            else:
+                nodes_meta, last_results, report_url, err_msg = await self._run_checkhost_measurement(
+                    endpoint=_CHECKHOST_HTTP_URL,
+                    host_arg=url_str,
+                    node_count=safe_nodes,
+                    timeout_seconds=safe_timeout,
+                    proxy=proxy,
+                )
+                if err_msg:
+                    res = MultiHttpResult(
+                        ok=False,
+                        status="error",
+                        target=host,
+                        url=url_str,
+                        provider="check-host",
+                        report_url=report_url,
+                        error_message=err_msg,
+                    )
+                else:
+                    nodes = parse_checkhost_http_results(nodes_meta, last_results)
+                    if not nodes:
+                        res = MultiHttpResult(
+                            ok=False,
+                            status="timeout",
+                            target=host,
+                            url=url_str,
+                            provider="check-host",
+                            report_url=report_url,
+                            error_message="等待 Check-Host HTTP 探测结果超时。",
+                        )
+                    else:
+                        any_ok = any(n.ok for n in nodes)
+                        all_ok = all(n.ok for n in nodes)
+                        res = MultiHttpResult(
+                            ok=any_ok,
+                            status="ok" if all_ok else ("partial" if any_ok else "timeout"),
+                            target=host,
+                            url=url_str,
+                            provider="check-host",
+                            nodes=nodes,
+                            unique_ips=_collect_unique_ips(nodes),
+                            report_url=report_url,
+                        )
+
+            if res.nodes or res.ok:
+                return res
+            if res.error_message:
+                errors.append(f"{name}: {res.error_message}")
+
+        return MultiHttpResult(
+            ok=False,
+            status="error",
+            target=host,
+            url=url_str,
+            provider=prov,
+            requested_locations=req_locs,
+            error_message="；".join(errors) if errors else "公共多节点 HTTP 探测失败，请稍后重试。",
         )

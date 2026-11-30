@@ -3,10 +3,67 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+import unicodedata
+
+from .localization import format_node_location, localize_carrier
 
 if TYPE_CHECKING:
-    from .multiping_service import MultiPingResult
+    from .mtr_probe import MtrHop
+    from .multiping_service import MultiHttpResult, MultiMtrResult, MultiPingResult
     from .ping_service import DnsLookupResult, MtrResult, PingMode, PingResult, TcpPingResult
+
+
+def _display_width(text: str) -> int:
+    """Compute monospace terminal display width accounting for East Asian wide characters."""
+    width = 0
+    for ch in text:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _pad_right(text: str, target_width: int) -> str:
+    pad = max(0, target_width - _display_width(text))
+    return text + (" " * pad)
+
+
+def _pad_left(text: str, target_width: int) -> str:
+    pad = max(0, target_width - _display_width(text))
+    return (" " * pad) + text
+
+
+def _format_aligned_table(
+    headers: list[str],
+    rows: list[list[str]],
+    alignments: list[str],
+    *,
+    sep: str = "  ",
+) -> list[str]:
+    """Render an East-Asian-width-aligned monospace text table."""
+    col_count = len(headers)
+    widths = [_display_width(h) for h in headers]
+    for row in rows:
+        for i in range(col_count):
+            cell_w = _display_width(row[i])
+            if cell_w > widths[i]:
+                widths[i] = cell_w
+
+    def _render_row(cells: list[str]) -> str:
+        parts: list[str] = []
+        for i, cell in enumerate(cells):
+            is_last = i == col_count - 1
+            align = alignments[i]
+            if align == "r":
+                parts.append(_pad_left(cell, widths[i]))
+            elif is_last:
+                parts.append(cell)
+            else:
+                parts.append(_pad_right(cell, widths[i]))
+        return sep.join(parts)
+
+    lines = [_render_row(headers)]
+    for row in rows:
+        lines.append(_render_row(row))
+    return lines
 
 
 def _fmt_ms(val: float | None) -> str:
@@ -41,6 +98,7 @@ def format_ping_result(
     *,
     use_markdown: bool = False,
     show_ip_location: bool = True,
+    show_ip_isp: bool = False,
     show_resolved_ip_list: bool = False,
     show_per_packet_rtt: bool = False,
 ) -> str:
@@ -91,7 +149,11 @@ def format_ping_result(
     if show_ip_location:
         if result.geo is not None:
             lines.append(
-                _field("IP 位置", result.geo.format_summary(use_markdown=use_markdown), use_markdown)
+                _field(
+                    "IP 位置",
+                    result.geo.format_summary(use_markdown=use_markdown, show_isp=show_ip_isp),
+                    use_markdown,
+                )
             )
         elif result.geo_failed:
             lines.append(_field("IP 位置", "查询失败或超时", use_markdown))
@@ -134,6 +196,7 @@ def format_tcping_result(
     *,
     use_markdown: bool = False,
     show_ip_location: bool = True,
+    show_ip_isp: bool = False,
     show_resolved_ip_list: bool = False,
     show_per_packet_rtt: bool = False,
 ) -> str:
@@ -186,7 +249,11 @@ def format_tcping_result(
     if show_ip_location:
         if result.geo is not None:
             lines.append(
-                _field("IP 位置", result.geo.format_summary(use_markdown=use_markdown), use_markdown)
+                _field(
+                    "IP 位置",
+                    result.geo.format_summary(use_markdown=use_markdown, show_isp=show_ip_isp),
+                    use_markdown,
+                )
             )
         elif result.geo_failed:
             lines.append(_field("IP 位置", "查询失败或超时", use_markdown))
@@ -229,6 +296,7 @@ def format_dns_result(
     *,
     use_markdown: bool = False,
     show_ip_location: bool = True,
+    show_ip_isp: bool = False,
 ) -> str:
     """Render a DnsLookupResult in either Markdown or clean plain-text format."""
     if result.status == "blocked":
@@ -295,7 +363,7 @@ def format_dns_result(
 
     if show_ip_location and result.ip_geos:
         geo_items = [
-            f"{_code(ip, use_markdown)}: {geo.format_summary(use_markdown=use_markdown)}"
+            f"{_code(ip, use_markdown)}: {geo.format_summary(use_markdown=use_markdown, show_isp=show_ip_isp)}"
             for ip, geo in result.ip_geos.items()
         ]
         lines.append(_field("归属地参考", "；".join(geo_items), use_markdown))
@@ -306,11 +374,104 @@ def format_dns_result(
 # ----------------------------------------------------------------------
 # MTR Route Trace
 # ----------------------------------------------------------------------
+def _build_mtr_table_lines(
+    hops: list[MtrHop],
+    *,
+    show_ip_location: bool = True,
+    show_latency: bool = False,
+    show_loss: bool = False,
+    show_hop_isp: bool = False,
+    show_route_tag: bool = True,
+) -> list[str]:
+    """Build an East-Asian-width-aligned hop table shared by local MTR and multi-node MTR."""
+    headers: list[str] = ["跳数", "节点 IP"]
+    alignments: list[str] = ["r", "l"]
+    if show_loss:
+        headers.append("丢包")
+        alignments.append("r")
+    if show_latency:
+        headers.append("平均/最小/最大(ms)")
+        alignments.append("l")
+
+    include_route = show_route_tag and any(bool(h.route_tag) for h in hops)
+    if include_route:
+        headers.append("线路")
+        alignments.append("l")
+
+    include_hop_loc = show_ip_location or any(h.geo is not None for h in hops)
+    if include_hop_loc:
+        headers.append("所在地")
+        alignments.append("l")
+
+    rows: list[list[str]] = []
+    for hop in hops:
+        ip_disp = hop.ip if hop.ip else "*"
+        row: list[str] = [str(hop.hop), ip_disp]
+        if show_loss:
+            row.append(f"{hop.loss_pct:.1f}%")
+        if show_latency:
+            if hop.received > 0 and hop.avg_ms is not None:
+                rtt_part = f"{_fmt_ms_compact(hop.avg_ms)}/{_fmt_ms_compact(hop.best_ms)}/{_fmt_ms_compact(hop.worst_ms)}"
+            else:
+                rtt_part = "*"
+            row.append(rtt_part)
+        if include_route:
+            if not hop.ip:
+                row.append("-")
+            elif hop.masked:
+                row.append("内网")
+            else:
+                row.append(hop.route_tag or "-")
+        if include_hop_loc:
+            if not hop.ip:
+                loc_part = "-"
+            elif hop.masked:
+                loc_part = "内网"
+            elif hop.geo is not None:
+                loc_part = (
+                    hop.geo.format_summary(use_markdown=False, show_isp=True)
+                    if show_hop_isp
+                    else (hop.geo.location or "-")
+                )
+            else:
+                loc_part = "-"
+            row.append(loc_part)
+        rows.append(row)
+
+    return _format_aligned_table(headers, rows, alignments)
+
+
+def _format_node_label(
+    location: str,
+    country: str,
+    city: str,
+    network: str,
+    asn: str,
+    *,
+    city_name_zh: bool,
+) -> str:
+    if country or city:
+        label = format_node_location(country, city, city_name_zh=city_name_zh)
+    else:
+        label = location
+    carrier = localize_carrier(network, use_zh=city_name_zh) if network else asn
+    if carrier:
+        if len(carrier) > 28:
+            carrier = carrier[:27].rstrip() + "…"
+        return f"{label} ({carrier})"
+    return label
+
+
 def format_mtr_result(
     result: MtrResult,
     *,
-    use_markdown: bool = False,
+    use_markdown: bool = True,
     show_ip_location: bool = True,
+    show_ip_isp: bool = False,
+    show_latency: bool = False,
+    show_loss: bool = False,
+    show_hop_isp: bool = False,
+    show_route_tag: bool = True,
 ) -> str:
     """Render an MtrResult in either Markdown or clean plain-text format."""
     if result.status == "blocked":
@@ -354,7 +515,11 @@ def format_mtr_result(
     if show_ip_location:
         if result.geo is not None:
             lines.append(
-                _field("目标位置", result.geo.format_summary(use_markdown=use_markdown), use_markdown)
+                _field(
+                    "目标位置",
+                    result.geo.format_summary(use_markdown=use_markdown, show_isp=show_ip_isp),
+                    use_markdown,
+                )
             )
         elif result.geo_failed:
             lines.append(_field("目标位置", "查询失败或超时", use_markdown))
@@ -373,20 +538,21 @@ def format_mtr_result(
             use_markdown,
         )
     )
+    if show_route_tag and result.route_summary:
+        lines.append(_field("线路识别", result.route_summary, use_markdown))
 
     if not result.hops:
         lines.append(_field("状态", result.error_message or "未获取到有效路由跳点。", use_markdown))
         return "\n".join(lines)
 
-    table_lines = ["跳数  节点 IP                  丢包    平均/最小/最大(ms)"]
-    for hop in result.hops:
-        ip_disp = hop.ip if hop.ip else "*"
-        if hop.received > 0 and hop.avg_ms is not None:
-            rtt_part = f"{_fmt_ms_compact(hop.avg_ms)}/{_fmt_ms_compact(hop.best_ms)}/{_fmt_ms_compact(hop.worst_ms)}"
-        else:
-            rtt_part = "*"
-        loss_part = f"{hop.loss_pct:5.1f}%"
-        table_lines.append(f"{hop.hop:>2d}    {ip_disp:<23s} {loss_part}  {rtt_part}")
+    table_lines = _build_mtr_table_lines(
+        result.hops,
+        show_ip_location=show_ip_location,
+        show_latency=show_latency,
+        show_loss=show_loss,
+        show_hop_isp=show_hop_isp,
+        show_route_tag=show_route_tag,
+    )
 
     if use_markdown:
         lines.append("```text")
@@ -399,32 +565,36 @@ def format_mtr_result(
 
 
 # ----------------------------------------------------------------------
-# Multi-Node Public API Ping
+# Multi-Node Public API Ping / TCPing / MTR / HTTP
 # ----------------------------------------------------------------------
 def format_multiping_result(
     result: MultiPingResult,
     *,
-    use_markdown: bool = False,
+    use_markdown: bool = True,
+    city_name_zh: bool = True,
 ) -> str:
     """Render a MultiPingResult from public APIs in Markdown or clean plain-text format."""
+    target_disp = f"{result.target}:{result.port}" if result.port is not None else result.target
+    mode_name = "多节点 TCPing" if result.port is not None else "多节点 Ping"
+
     if result.status == "blocked":
-        lines = [_header("多节点 Ping 已拦截", result.target, use_markdown)]
+        lines = [_header(f"{mode_name} 已拦截", target_disp, use_markdown)]
         lines.append(_field("原因", result.error_message, use_markdown))
         return "\n".join(lines)
 
     if result.status == "error" or not result.nodes:
-        lines = [_header("多节点 Ping 失败", result.target, use_markdown)]
+        lines = [_header(f"{mode_name} 失败", target_disp, use_markdown)]
         if result.provider:
             lines.append(_field("数据源", _code(result.provider, use_markdown), use_markdown))
         lines.append(_field("原因", result.error_message or "未获取到节点返回数据。", use_markdown))
         return "\n".join(lines)
 
     title_map = {
-        "ok": "多节点 Ping 结果",
-        "partial": "多节点 Ping 结果（部分可达）",
-        "timeout": "多节点 Ping 全部超时",
+        "ok": f"{mode_name} 结果",
+        "partial": f"{mode_name} 结果（部分可达）",
+        "timeout": f"{mode_name} 全部超时",
     }
-    title = title_map.get(result.status, "多节点 Ping 结果")
+    title = title_map.get(result.status, f"{mode_name} 结果")
     provider_label = {
         "globalping": "Globalping API",
         "check-host": "Check-Host API",
@@ -432,7 +602,7 @@ def format_multiping_result(
 
     ok_nodes = [n for n in result.nodes if n.ok and n.avg_ms is not None]
     total_nodes = len(result.nodes)
-    lines = [_header(title, result.target, use_markdown)]
+    lines = [_header(title, target_disp, use_markdown)]
     lines.append(
         _field(
             "探测概览",
@@ -467,10 +637,14 @@ def format_multiping_result(
 
     multi_ip = len(result.unique_ips) > 1
     for node in result.nodes:
-        label = node.location
-        if node.network:
-            net_short = node.network[:24]
-            label = f"{label} ({net_short})"
+        label = _format_node_label(
+            node.location,
+            node.country,
+            node.city,
+            node.network,
+            node.asn,
+            city_name_zh=city_name_zh,
+        )
         if node.ok and node.avg_ms is not None:
             metric = f"平均 {_code(_fmt_ms(node.avg_ms), use_markdown)}"
             if node.loss_pct > 0:
@@ -480,6 +654,169 @@ def format_multiping_result(
         else:
             metric = node.error_message or "超时"
         lines.append(_field(label, metric, use_markdown))
+
+    if result.report_url:
+        lines.append(_field("在线报告", result.report_url, use_markdown))
+
+    return "\n".join(lines)
+
+
+def format_multimtr_result(
+    result: MultiMtrResult,
+    *,
+    use_markdown: bool = True,
+    city_name_zh: bool = True,
+    show_ip_location: bool = True,
+    show_latency: bool = False,
+    show_loss: bool = False,
+    show_hop_isp: bool = False,
+    show_route_tag: bool = True,
+) -> str:
+    """Render a MultiMtrResult across remote Globalping nodes."""
+    target_disp = f"{result.target}:{result.port}" if result.port is not None else result.target
+    if result.status == "blocked":
+        lines = [_header("多节点 MTR 已拦截", target_disp, use_markdown)]
+        lines.append(_field("原因", result.error_message, use_markdown))
+        return "\n".join(lines)
+
+    if result.status == "error" or not result.nodes:
+        lines = [_header("多节点 MTR 失败", target_disp, use_markdown)]
+        lines.append(_field("原因", result.error_message or "未获取到多节点 MTR 返回数据。", use_markdown))
+        return "\n".join(lines)
+
+    ok_nodes = [n for n in result.nodes if n.ok]
+    proto = f"TCP {result.port}" if result.port is not None else "ICMP"
+    lines = [_header("多节点 MTR 路由追踪结果", target_disp, use_markdown)]
+    lines.append(
+        _field(
+            "探测概览",
+            f"接口 {_code('Globalping API', use_markdown)} | 协议 {_code(proto, use_markdown)} | 成功节点 {_code(f'{len(ok_nodes)}/{len(result.nodes)}', use_markdown)}",
+            use_markdown,
+        )
+    )
+
+    for idx, node in enumerate(result.nodes, start=1):
+        label = _format_node_label(
+            node.location,
+            node.country,
+            node.city,
+            node.network,
+            node.asn,
+            city_name_zh=city_name_zh,
+        )
+        if not node.ok or not node.hops:
+            lines.append(_field(f"节点 {idx} · {label}", node.error_message or "追踪失败", use_markdown))
+            continue
+
+        reach = "已达目标" if node.reached_target else f"{len(node.hops)} 跳"
+        summary_parts = [f"共 {len(node.hops)} 跳（{reach}）"]
+        if node.resolved_ip:
+            summary_parts.append(f"解析 {_code(node.resolved_ip, use_markdown)}")
+        if show_route_tag and node.route_summary:
+            summary_parts.append(f"线路：{node.route_summary}")
+        lines.append(_field(f"节点 {idx} · {label}", " | ".join(summary_parts), use_markdown))
+
+        table_lines = _build_mtr_table_lines(
+            node.hops,
+            show_ip_location=show_ip_location,
+            show_latency=show_latency,
+            show_loss=show_loss,
+            show_hop_isp=show_hop_isp,
+            show_route_tag=show_route_tag,
+        )
+        if use_markdown:
+            lines.append("```text")
+            lines.extend(table_lines)
+            lines.append("```")
+        else:
+            lines.extend(table_lines)
+
+    return "\n".join(lines)
+
+
+def format_multihttp_result(
+    result: MultiHttpResult,
+    *,
+    use_markdown: bool = True,
+    city_name_zh: bool = True,
+) -> str:
+    """Render a MultiHttpResult (status code + DNS/TCP/TLS/TTFB/Total breakdown)."""
+    if result.status == "blocked":
+        lines = [_header("多节点 HTTP 测速已拦截", result.url, use_markdown)]
+        lines.append(_field("原因", result.error_message, use_markdown))
+        return "\n".join(lines)
+
+    if result.status == "error" or not result.nodes:
+        lines = [_header("多节点 HTTP 测速失败", result.url, use_markdown)]
+        if result.provider:
+            lines.append(_field("数据源", _code(result.provider, use_markdown), use_markdown))
+        lines.append(_field("原因", result.error_message or "未获取到节点返回数据。", use_markdown))
+        return "\n".join(lines)
+
+    title_map = {
+        "ok": "多节点 HTTP 测速结果",
+        "partial": "多节点 HTTP 测速结果（部分成功）",
+        "timeout": "多节点 HTTP 测速全部超时",
+    }
+    provider_label = {
+        "globalping": "Globalping API",
+        "check-host": "Check-Host API",
+    }.get(result.provider, result.provider or "公共 API")
+
+    ok_nodes = [n for n in result.nodes if n.ok and n.total_ms is not None]
+    lines = [_header(title_map.get(result.status, "多节点 HTTP 测速结果"), result.url, use_markdown)]
+    lines.append(
+        _field(
+            "探测概览",
+            f"接口 {_code(provider_label, use_markdown)} | 成功节点 {_code(f'{len(ok_nodes)}/{len(result.nodes)}', use_markdown)}",
+            use_markdown,
+        )
+    )
+
+    totals = [n.total_ms for n in ok_nodes if n.total_ms is not None]
+    if totals:
+        lines.append(
+            _field(
+                "总耗时统计",
+                f"最快 {_code(_fmt_ms(min(totals)), use_markdown)} / "
+                f"均值 {_code(_fmt_ms(sum(totals) / len(totals)), use_markdown)} / "
+                f"最慢 {_code(_fmt_ms(max(totals)), use_markdown)}",
+                use_markdown,
+            )
+        )
+
+    if result.unique_ips:
+        shown = result.unique_ips[:4]
+        sep = "、" if use_markdown else ", "
+        ip_str = sep.join(_code(ip, use_markdown) for ip in shown)
+        if len(result.unique_ips) > 4:
+            ip_str += f" 等 {len(result.unique_ips)} 个 IP"
+        lines.append(_field("解析 IP", ip_str, use_markdown))
+
+    for node in result.nodes:
+        label = _format_node_label(
+            node.location,
+            node.country,
+            node.city,
+            node.network,
+            node.asn,
+            city_name_zh=city_name_zh,
+        )
+        if not node.ok or node.total_ms is None:
+            lines.append(_field(label, node.error_message or "请求失败", use_markdown))
+            continue
+
+        code_part = f"HTTP {_code(str(node.status_code), use_markdown)}" if node.status_code is not None else "OK"
+        segs: list[str] = [f"总计 {_code(_fmt_ms(node.total_ms), use_markdown)}"]
+        if node.ttfb_ms is not None:
+            segs.append(f"TTFB {_fmt_ms_compact(node.ttfb_ms)}")
+        if node.dns_ms is not None:
+            segs.append(f"DNS {_fmt_ms_compact(node.dns_ms)}")
+        if node.tcp_ms is not None:
+            segs.append(f"TCP {_fmt_ms_compact(node.tcp_ms)}")
+        if node.tls_ms is not None:
+            segs.append(f"TLS {_fmt_ms_compact(node.tls_ms)}")
+        lines.append(_field(label, f"{code_part} | {' / '.join(segs)}", use_markdown))
 
     if result.report_url:
         lines.append(_field("在线报告", result.report_url, use_markdown))
@@ -497,12 +834,14 @@ def format_help_message(
     max_count: int = 10,
     allow_custom_dns: bool = True,
     default_dns_label: str = "",
-    use_markdown: bool = False,
+    use_markdown: bool = True,
     mode: PingMode = "ping",
     mtr_cmd: str = "/mtr",
     dns_cmd: str = "/dns",
     tcping_cmd: str = "/tcping",
     multiping_cmd: str = "/mping",
+    multimtr_cmd: str = "/mmtr",
+    http_cmd: str = "/http",
     default_tcp_port: int = 80,
     default_max_hops: int = 20,
     default_nodes: int = 6,
@@ -519,7 +858,7 @@ def format_help_message(
                     f"- `{target_cmd} <域名或IP>`：默认追踪最多 `{default_max_hops}` 跳",
                     f"- `{target_cmd} -H <最大跳数> -c <每跳次数> <目标>`：自定义最大跳数与每跳发包数",
                     f"- `{target_cmd} -4 / -6 <目标>`：强制 IPv4 或 IPv6 路由追踪",
-                    f"- 示例：`{target_cmd} -H 15 -c 3 1.1.1.1`",
+                    f"- 示例：`{target_cmd} -H 15 -c 4 1.1.1.1`",
                 ]
             )
         return "\n".join(
@@ -528,7 +867,7 @@ def format_help_message(
                 f"  {target_cmd} <域名或IP>  默认追踪最多 {default_max_hops} 跳",
                 f"  {target_cmd} -H <最大跳数> -c <每跳次数> <目标>  自定义跳数与发包数",
                 f"  {target_cmd} -4 / -6 <目标>  强制 IPv4 或 IPv6 追踪",
-                f"示例：{target_cmd} -H 15 -c 3 1.1.1.1",
+                f"示例：{target_cmd} -H 15 -c 4 1.1.1.1",
             ]
         )
 
@@ -581,42 +920,80 @@ def format_help_message(
         if use_markdown:
             return "\n".join(
                 [
-                    "**多节点公共 API Ping 用法**",
+                    "**多节点公共 API Ping / TCPing 用法**",
                     f"- `{target_cmd} <域名或IP>`：调用公共接口从全球多节点并发 Ping（默认 `{default_nodes}` 个节点）",
-                    f"- `{target_cmd} -l <地区列表> --nodes <数量> <目标>`：指定地区（如 `HK,JP,SG,US,DE`）与节点数",
+                    f"- `{target_cmd} -p <端口> <目标>`（或 `<目标>:<端口>`）：全球多节点 TCP 端口连通测速",
+                    f"- `{target_cmd} -l <地区列表> --nodes <数量> <目标>`：指定地区（如 `CN,HK,JP,SG,US,DE`）与节点数",
                     f"- `{target_cmd} --provider <auto|globalping|check-host> <目标>`：选择公共接口源",
-                    f"- 示例：`{target_cmd} -l HK,JP,US,DE --nodes 6 cloudflare.com`",
+                    f"- 示例：`{target_cmd} -l CN,HK,JP,US,DE --nodes 6 cloudflare.com`",
                 ]
             )
         return "\n".join(
             [
-                "多节点公共 API Ping 用法：",
+                "多节点公共 API Ping / TCPing 用法：",
                 f"  {target_cmd} <域名或IP>  调用公共接口从全球多节点 Ping（默认 {default_nodes} 节点）",
-                f"  {target_cmd} -l <地区列表> --nodes <数量> <目标>  指定地区（如 HK,JP,SG,US,DE）",
+                f"  {target_cmd} -p <端口> <目标>（或 <目标>:<端口>）  全球多节点 TCP 端口测速",
+                f"  {target_cmd} -l <地区列表> --nodes <数量> <目标>  指定地区（如 CN,HK,JP,SG,US,DE）",
                 f"  {target_cmd} --provider <auto|globalping|check-host> <目标>  指定公共接口",
-                f"示例：{target_cmd} -l HK,JP,US,DE --nodes 6 cloudflare.com",
+                f"示例：{target_cmd} -l CN,HK,JP,US,DE --nodes 6 cloudflare.com",
+            ]
+        )
+
+    if mode == "multimtr":
+        target_cmd = multimtr_cmd.strip() or f"{cmd} mmtr"
+        if use_markdown:
+            return "\n".join(
+                [
+                    "**多节点远程 MTR 路由追踪用法**",
+                    f"- `{target_cmd} <域名或IP>`：通过 Globalping 从多地节点发起路由追踪与线路识别",
+                    f"- `{target_cmd} -l <地区列表> --nodes <数量> -p <端口> <目标>`：指定节点地区、数量与 TCP MTR 端口",
+                    f"- 示例：`{target_cmd} -l CN,HK,JP --nodes 3 1.1.1.1`",
+                ]
+            )
+        return "\n".join(
+            [
+                "多节点远程 MTR 路由追踪用法：",
+                f"  {target_cmd} <域名或IP>  通过 Globalping 从多地节点发起路由追踪与线路识别",
+                f"  {target_cmd} -l <地区列表> --nodes <数量> -p <端口> <目标>  指定地区、数量与 TCP 端口",
+                f"示例：{target_cmd} -l CN,HK,JP --nodes 3 1.1.1.1",
+            ]
+        )
+
+    if mode == "http":
+        target_cmd = http_cmd.strip() or f"{cmd} http"
+        if use_markdown:
+            return "\n".join(
+                [
+                    "**多节点 HTTP/HTTPS 测速用法**",
+                    f"- `{target_cmd} <URL或域名>`：全球多节点并发测试状态码、DNS、TCP、TLS、TTFB 与总耗时",
+                    f"- `{target_cmd} -l <地区列表> --nodes <数量> <URL>`：指定地区与节点数",
+                    f"- 示例：`{target_cmd} -l CN,HK,JP,US https://www.cloudflare.com`",
+                ]
+            )
+        return "\n".join(
+            [
+                "多节点 HTTP/HTTPS 测速用法：",
+                f"  {target_cmd} <URL或域名>  全球多节点测试状态码与 DNS/TCP/TLS/TTFB 耗时",
+                f"  {target_cmd} -l <地区列表> --nodes <数量> <URL>  指定地区与节点数",
+                f"示例：{target_cmd} -l CN,HK,JP,US https://www.cloudflare.com",
             ]
         )
 
     # Default comprehensive help for /ping
     shortcut_hints: list[str] = []
-    if mtr_cmd:
-        shortcut_hints.append(f"`{mtr_cmd}`" if use_markdown else mtr_cmd)
-    if dns_cmd:
-        shortcut_hints.append(f"`{dns_cmd}`" if use_markdown else dns_cmd)
-    if tcping_cmd:
-        shortcut_hints.append(f"`{tcping_cmd}`" if use_markdown else tcping_cmd)
-    if multiping_cmd:
-        shortcut_hints.append(f"`{multiping_cmd}`" if use_markdown else multiping_cmd)
+    for sc in (mtr_cmd, dns_cmd, tcping_cmd, multiping_cmd, multimtr_cmd, http_cmd):
+        if sc:
+            shortcut_hints.append(f"`{sc}`" if use_markdown else sc)
 
     if use_markdown:
         lines = [
-            "**网络诊断（Ping / MTR / DNS / TCPing / 多节点）插件用法**",
+            "**网络诊断（Ping / MTR / DNS / TCPing / 多节点 / HTTP）插件用法**",
             f"- `{cmd} <域名或IP>`：本地 ICMP Ping（默认 `{default_count}` 次，支持 `-4`/`-6`、`-c 1~{max_count}`）",
             f"- `{cmd} tcp <目标>:<端口>`（或 `-p <端口>`）：TCPing 端口握手测速（默认端口 `{default_tcp_port}`）",
-            f"- `{cmd} mtr <目标>`（支持 `-H <跳数>`、`-c <次数>`）：MTR 路由追踪",
+            f"- `{cmd} mtr <目标>`（支持 `-H <跳数>`、`-c <次数>`）：本地 MTR 路由追踪与三网线路识别",
             f"- `{cmd} dns <域名>`（支持 `-d ali,cf,google` / `-c <次数>` / `-t <记录类型>`）：仅 DNS 多节点/多次解析",
-            f"- `{cmd} multi <目标>`（支持 `-l HK,JP,US` / `--nodes <数量>` / `--provider`）：公共 API 全球多节点 Ping",
+            f"- `{cmd} multi <目标>`（支持 `-p <端口>` / `-l CN,HK,JP,US` / `--nodes <数量>`）：全球多节点 Ping / TCPing",
+            f"- `{cmd} mmtr <目标>` / `{cmd} http <URL>`：全球多节点远程 MTR 与 HTTP 测速",
         ]
         if allow_custom_dns:
             lines.append(
@@ -636,12 +1013,13 @@ def format_help_message(
         return "\n".join(lines)
 
     lines = [
-        "网络诊断（Ping / MTR / DNS / TCPing / 多节点）插件用法：",
+        "网络诊断（Ping / MTR / DNS / TCPing / 多节点 / HTTP）插件用法：",
         f"  {cmd} <域名或IP>  本地 ICMP Ping（默认 {default_count} 次，支持 -4/-6、-c 1~{max_count}）",
         f"  {cmd} tcp <目标>:<端口>（或 -p <端口>）  TCPing 端口测速（默认端口 {default_tcp_port}）",
-        f"  {cmd} mtr <目标>（支持 -H <跳数> -c <次数>）  MTR 路由追踪",
+        f"  {cmd} mtr <目标>（支持 -H <跳数> -c <次数>）  本地 MTR 路由追踪与线路识别",
         f"  {cmd} dns <域名>（支持 -d ali,cf -c <次数> -t <类型>）  仅 DNS 多节点/多次解析",
-        f"  {cmd} multi <目标>（支持 -l HK,JP,US --nodes <数量>）  公共 API 多节点 Ping",
+        f"  {cmd} multi <目标>（支持 -p <端口> -l CN,HK,JP --nodes <数量>）  全球多节点 Ping / TCPing",
+        f"  {cmd} mmtr <目标> / {cmd} http <URL>  全球多节点远程 MTR 与 HTTP 测速",
     ]
     if allow_custom_dns:
         lines.append(

@@ -1,6 +1,6 @@
 # astrbot_plugin_ping
 
-面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的全能网络诊断插件，集成本地 **ICMP Ping**、**TCPing 端口握手测速**、**MTR 路由追踪**、**仅 DNS 模式（多 DNS / 多次解析对比）** 以及 **公共 API 全球多节点 Ping** 五大能力。默认支持 `/ping` 主指令及 `/mtr`、`/dns`、`/tcping`（`/tcpping`）、`/mping` 快捷指令（均可在 WebUI 配置页自定义或清空禁用），内置本地/内网 IP 安全拦截、IP 归属地查询开关与 Markdown 输出开关。
+面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的全能网络诊断插件，集成本地 **ICMP Ping**、**TCPing 端口握手测速**、**MTR 路由追踪（含三网线路识别）**、**仅 DNS 模式（多 DNS / 多次解析对比）** 以及 **公共 API 全球多节点 Ping / TCPing / 远程 MTR / HTTP 测速**。默认开启 Markdown 输出（适配 QQ 机器人等平台），支持 `/ping` 主指令及 `/mtr`、`/dns`、`/tcping`（`/tcpping`）、`/mping`、`/mmtr`、`/http` 快捷指令（均可在 WebUI 配置页自定义或清空禁用）。
 
 ## 功能特性
 
@@ -8,22 +8,25 @@
   - 基于 Python 标准库 `socket` 实现纯 Python ICMP / ICMPv6 探测（优先无特权 `SOCK_DGRAM` ICMP 套接字，自动回退 `SOCK_RAW`），精简 Docker 容器免装 `iputils-ping` 开箱即用；同时保留系统 `ping` 自动回退。
 - **MTR 路由追踪（`/mtr` 或 `/ping mtr`）**：
   - 内置纯 Python 流水线并发 ICMP/ICMPv6 MTR 引擎，并支持自动回退系统 `mtr`、Windows `tracert` 与 Linux/macOS `traceroute`。
-  - 支持 `-4`/`-6`、`-H`/`--hops` 自定义最大跳数、`-c` 每跳发包数；内置 **MTR 内网跳点脱敏**（默认开启，群聊中自动将宿主机局域网中间跳点显示为 `<内网跳点>`，避免泄露内网拓扑）。
+  - 默认每跳发送 **4** 个探测包；支持 `-4`/`-6`、`-H`/`--hops` 自定义最大跳数、`-c` 每跳发包数；按东亚字符宽对齐展示各列，自动查询并显示每一跳的 IP 地理位置，并通过 **IP 段 + ASN** 自动识别三网骨干线路特征（如电信 `CN2 GIA/GT`、`163`、联通 `9929/169`、移动 `CMIN2/CMI`）；延迟、丢包率与机房名称均可在后台按需开启；内置 **MTR 内网跳点脱敏**（默认开启，群聊中自动将宿主机局域网中间跳点显示为 `<内网跳点>`，避免泄露内网拓扑）。
 - **仅 DNS 模式（`/dns` 或 `/ping dns`）**：
   - 支持同时向**多个 DNS 服务器**并发发起解析（支持 `-d ali,dnspod,cf,google`、`@ali @cf` 或 `-d all`），并支持通过 `-c <次数>` 对每个 DNS **连续解析多次**，输出每次平均/最小/最大解析延迟、成功率、TTL、CNAME 链，并自动检测多次解析是否变化及多节点一致性（快速排查 GeoDNS / CDN / DNS 污染）。
   - 支持查询指定记录类型：`-t A` / `AAAA` / `CNAME` / `MX` / `TXT` / `NS` / `PTR`。
 - **TCPing 端口握手测速（`/tcping`、`/tcpping` 或 `/ping tcp`）**：
   - 纯 Python 异步 TCP 三次握手测速，无需任何特殊权限，可穿透禁 ICMP Ping 的目标。
   - 支持 `example.com:443`、`[ipv6]:443`、`example.com 443`、`-p 443` 以及自动识别 `https://`（443）/ `http://`（80）默认端口，清晰区分连接成功、端口拒绝（Connection Refused）与防火墙超时。
-- **公共 API 全球多节点 Ping（`/mping` 或 `/ping multi`）**：
+- **公共 API 全球多节点 Ping / TCPing / 远程 MTR / HTTP 测速（`/mping`、`/mmtr`、`/http`）**：
   - 内置 **Globalping API v1** 与 **Check-Host.net JSON API** 两个免费免密钥公共数据源，默认 `auto` 自动容错回退（Globalping 限流或异常时自动切换 Check-Host），亦支持选填 Globalping 免费个人 Token 提升频率上限。
-  - 支持 `-l HK,JP,SG,US,DE` 指定全球地区、`--nodes <数量>` 指定节点数、`-4`/`-6` 强制协议族、`--provider <auto|globalping|check-host>` 指定数据源，并按延迟排序展示各节点耗时、丢包率与多地解析 IP。
+  - 默认包含国内节点（`CN`）及 `HK,JP,SG,US,DE`，支持 `-l CN,HK,JP,SG,US,DE` 指定全球地区、`--nodes <数量>` 指定节点数、`-p <端口>` 全球多节点 TCPing / TCP MTR、`-4`/`-6` 强制协议族、`--provider <auto|globalping|check-host>` 指定数据源，并按延迟排序展示各节点城市、运营商（默认中文化城市与常见国内运营商名称，可在配置页关闭）及多地解析 IP。
+  - `/mmtr` 支持从全球多地探针发起远程 MTR 路由追踪与三网线路识别；`/http` 支持全球多节点测试 HTTP 状态码及 `DNS / TCP / TLS / TTFB / 总耗时`。
+- **分级并发限流与单用户冷却（默认开启）**：
+  - 本地轻量诊断（Ping / TCPing / DNS）与耗时/远程任务（MTR / 多节点 API）分池并发限流，并支持按发送者设置冷却时间（默认 3 秒，`--help` 不受限制），避免群聊刷屏。
 - **后台默认 DNS + 单次指令自定义 DNS（零额外依赖）**：
   - 纯 Python RFC 1035（UDP DNS + TC 截断自动回退 TCP DNS）与 RFC 8484（DoH `application/dns-message`）解析器，内置阿里、腾讯 DNSPod、114、Cloudflare、Google、Quad9 及对应 DoH 预设。
 - **本地/内网/保留 IP 安全拦截（默认开启）**：
   - 自动拦截回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.local`）、私有内网（`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`）、链路本地与云元数据网段（`169.254/16`、`fe80::/10`）、CGNAT（`100.64/10`）及 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`），防 DNS 重绑定与单次 `-d` DNS SSRF。
 - **可选 IP 地理位置回传 & Markdown 输出开关**：
-  - 并发异步查询目标 IP 归属地与 ASN（`ip-api.com` / `ipwho.is` / `ipinfo.io` 自动容错 + TTL 缓存）。
+  - 并发异步查询目标 IP 与 MTR 每跳 IP 归属地（`ip-api.com` / `ipwho.is` / `ipinfo.io` 自动容错 + TTL 缓存 + 批量查询）；默认仅显示地理位置，Ping 运营商名称（`show_ip_isp`）与城市中文翻译（`city_name_zh`）均可在后台独立开关。
   - 可在 WebUI 一键切换纯文本 / Markdown 输出并同步设置 `use_markdown` 标记。
 
 ## 安装与更新
@@ -64,7 +67,7 @@ git clone https://github.com/x1BF52/astrbot_plugin_ping.git
 
 | 指令示例 | 说明 |
 | --- | --- |
-| `/mtr 1.1.1.1` 或 `/ping mtr example.com` | 默认追踪最多 20 跳、每跳 3 包 |
+| `/mtr 1.1.1.1` 或 `/ping mtr example.com` | 默认追踪最多 20 跳、每跳 4 包 |
 | `/mtr -H 15 -c 4 cloudflare.com` | 指定最大 15 跳、每跳发送 4 个探测包 |
 | `/mtr -6 -d cf google.com` | 指定使用 Cloudflare DNS 解析并执行 IPv6 路由追踪 |
 
@@ -86,14 +89,16 @@ git clone https://github.com/x1BF52/astrbot_plugin_ping.git
 | `/ping -p 80 example.com` | 传入 `-p` 参数时自动进入 TCPing 模式 |
 | `/tcping https://example.com` | 自动识别 HTTPS 默认端口 `443` |
 
-### 5. 公共 API 全球多节点 Ping（`/mping` 或 `/ping multi`）
+### 5. 公共 API 全球多节点 Ping / TCPing / 远程 MTR / HTTP 测速
 
 | 指令示例 | 说明 |
 | --- | --- |
 | `/mping cloudflare.com` 或 `/ping multi example.com` | 使用默认公共 API 从多地节点并发 Ping |
-| `/mping -l HK,JP,SG,US,DE --nodes 6 github.com` | 指定节点地区与节点数量 |
+| `/mping -p 443 -l CN,HK,JP cloudflare.com` | 全球多节点并发测试 TCP 443 端口连通性与延迟 |
+| `/mping -l CN,HK,JP,SG,US,DE --nodes 6 github.com` | 指定节点地区与节点数量 |
 | `/mping --provider check-host example.com` | 指定使用 Check-Host.net 接口（附带在线报告链接） |
-| `/mping -6 -l US,DE,JP cloudflare.com` | 强制全球节点使用 IPv6 Ping（Globalping） |
+| `/mmtr -l CN,HK,JP --nodes 3 1.1.1.1` | 通过 Globalping 从多地发起远程 MTR 路由追踪与线路识别 |
+| `/http -l CN,HK,JP,US https://www.cloudflare.com` | 全球多节点测试 HTTP 状态码与 DNS/TCP/TLS/TTFB 耗时 |
 
 ## 输出示例
 
@@ -109,31 +114,32 @@ Cloudflare (1.1.1.1)：93.184.216.34 (TTL 300) — 成功 3/3, 均值 45.2 ms (4
 Google (8.8.8.8)：93.184.216.34 (TTL 299) — 成功 3/3, 均值 52.7 ms (50.1~55.9 ms)
 ```
 
-**MTR 路由追踪（纯文本）：**
+**MTR 路由追踪（纯文本，默认仅显示地理位置，延迟/丢包/机房名可在配置开启）：**
 
 ```text
 MTR 路由追踪结果：1.1.1.1
 目标 IP：1.1.1.1 (IPv4)
-目标位置：澳大利亚 | Cloudflare, Inc. (AS13335)
-追踪信息：共 4 跳（已到达目标）| 每跳 3 包 | 引擎：内置纯 Python MTR
-跳数  节点 IP                  丢包    平均/最小/最大(ms)
- 1    <内网跳点>                0.0%  0.8/0.6/1.0
- 2    100.64.0.1                0.0%  4.2/3.9/4.5
- 3    *                       100.0%  *
- 4    1.1.1.1                   0.0%  12.4/11.9/13.1
+目标位置：澳大利亚
+追踪信息：共 4 跳（已到达目标）| 每跳 4 包 | 引擎：内置纯 Python MTR
+跳数  节点 IP      所在地
+   1  <内网跳点>   内网
+   2  202.97.33.1  中国 广东 广州
+   3  *            -
+   4  1.1.1.1      澳大利亚
 ```
 
 **多节点公共 API Ping（纯文本）：**
 
 ```text
 多节点 Ping 结果：cloudflare.com
-探测概览：接口 Globalping API | 可达节点 4/4
-全局延迟：最快 2.1 ms / 均值 11.4 ms / 最慢 24.8 ms
+探测概览：接口 Globalping API | 可达节点 5/5
+全局延迟：最快 2.1 ms / 均值 12.1 ms / 最慢 24.8 ms
 解析 IP：104.16.132.229
-中国香港·Hong Kong (Cloudflare AS13335)：平均 2.1 ms
-日本·Tokyo (Linode AS63949)：平均 5.4 ms
-德国·Frankfurt (Hetzner AS24940)：平均 13.3 ms
-美国·Chicago (DigitalOcean AS14061)：平均 24.8 ms
+中国·北京 (中国电信)：平均 15.2 ms
+中国香港 (Cloudflare)：平均 2.1 ms
+日本·东京 (Linode)：平均 5.4 ms
+德国·法兰克福 (Hetzner)：平均 13.3 ms
+美国·芝加哥 (DigitalOcean)：平均 24.8 ms
 ```
 
 ## 项目结构
@@ -148,8 +154,10 @@ astrbot_plugin_ping/
 ├── mtr_probe.py           # 纯 Python 流水线 MTR 引擎与系统 mtr/tracert/traceroute 解析回退
 ├── multiping_service.py   # 公共 API 多节点 Ping 客户端（Globalping v1 + Check-Host.net）
 ├── security.py            # 目标归一化、端口提取与本地/内网/保留 IP 安全过滤
-├── geo_lookup.py          # IP 归属地异步多源查询与 TTL 缓存
-├── formatting.py          # 统一的纯文本 / Markdown 输出与各模式帮助排版
+├── geo_lookup.py          # IP 归属地异步多源查询、批量查询与 TTL 缓存
+├── localization.py        # 国家/地区/城市与常见运营商中文化映射
+├── route_classifier.py    # 依据 IP 段与 ASN 的三网骨干线路特征识别（CN2/163/9929/CMIN2 等）
+├── formatting.py          # 统一的纯文本 / Markdown 输出、东亚字符列对齐与各模式帮助排版
 ├── _conf_schema.json      # AstrBot WebUI 可视化配置 Schema
 ├── metadata.yaml          # 插件元数据
 ├── requirements.txt       # Python 依赖（aiohttp>=3.9.0）

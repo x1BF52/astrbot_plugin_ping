@@ -39,7 +39,23 @@
     "default": [
       "/mping"
     ],
-    "hint": "公共 API 全球多节点 Ping 独立快捷触发词（默认 /mping）；清空列表则禁用独立快捷指令，但仍可通过 /ping multi 使用。"
+    "hint": "公共 API 全球多节点 Ping / TCPing 独立快捷触发词（默认 /mping）；清空列表则禁用独立快捷指令，但仍可通过 /ping multi 使用。"
+  },
+  "mmtr_commands": {
+    "description": "多节点远程 MTR 快捷指令",
+    "type": "list",
+    "default": [
+      "/mmtr"
+    ],
+    "hint": "Globalping 全球多节点远程 MTR 路由追踪快捷触发词（默认 /mmtr）；清空列表则禁用独立快捷指令，但仍可通过 /ping mmtr 使用。"
+  },
+  "http_commands": {
+    "description": "多节点 HTTP 测速快捷指令",
+    "type": "list",
+    "default": [
+      "/http"
+    ],
+    "hint": "公共 API 全球多节点 HTTP/HTTPS 测速快捷触发词（默认 /http）；清空列表则禁用独立快捷指令，但仍可通过 /ping http 使用。"
   },
   "dns_preset": {
     "description": "默认 DNS 解析服务器",
@@ -134,26 +150,38 @@
     "description": "多节点 Ping 默认地区列表（Globalping）",
     "type": "list",
     "default": [
+      "CN",
       "HK",
       "JP",
       "SG",
       "US",
-      "DE",
-      "GB"
+      "DE"
     ],
-    "hint": "Globalping 默认优先抽取的地区/国家代码（如 HK、JP、SG、US、DE、GB、asia、europe）；留空则由 Globalping 在全球随机均衡挑选节点。"
+    "hint": "Globalping 默认优先抽取的地区/国家代码（如 CN、HK、JP、SG、US、DE、asia、europe）；留空则由 Globalping 在全球随机均衡挑选节点。"
   },
   "output_markdown": {
     "description": "使用 Markdown 格式输出",
     "type": "bool",
-    "default": false,
-    "hint": "开启后输出 Markdown 排版并设置消息链 use_markdown 标记（适合 Telegram、Discord、QQ 官方机器人、WebChat 等支持 Markdown 的平台）；关闭时输出干净的纯文本。"
+    "default": true,
+    "hint": "默认开启。开启后输出 Markdown 排版（MTR 表格使用独立 ```text``` 等宽代码块）并设置消息链 use_markdown 标记（适合 QQ 机器人、Telegram、Discord、WebChat 等）；关闭时输出干净的纯文本。"
   },
   "show_ip_location": {
-    "description": "回传解析 IP 的地理位置与运营商",
+    "description": "回传解析 IP 的地理位置",
     "type": "bool",
     "default": true,
-    "hint": "开启后在探测的同时异步查询目标解析 IP 的归属地、ISP 与 ASN 信息；关闭后不发起外部 IP 归属地请求。"
+    "hint": "开启后在探测的同时异步查询目标解析 IP 与 MTR 每跳 IP 的归属地信息；关闭后不发起外部 IP 归属地请求。"
+  },
+  "show_ip_isp": {
+    "description": "Ping 显示运营商名称与 ASN",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭（仅显示 IP 地理位置）；开启后在 Ping / TCPing / DNS / MTR 目标归属地中额外显示运营商（ISP）与 ASN 信息。"
+  },
+  "city_name_zh": {
+    "description": "城市名称显示为中文",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后将多节点 Ping（mping）及 IP 归属地中的常见城市名称显示为中文；关闭后保留英文原名。"
   },
   "ip_geo_provider": {
     "description": "IP 归属地查询源",
@@ -291,13 +319,48 @@
       "mtr_default_count": {
         "description": "MTR 默认每跳发包次数",
         "type": "int",
-        "default": 3,
+        "default": 4,
         "slider": {
           "min": 1,
           "max": 10,
           "step": 1
         },
-        "hint": "未通过 -c 指定时，MTR 对每一跳默认发送的探测包数量。"
+        "hint": "未通过 -c 指定时，MTR 对每一跳默认发送的探测包数量（默认 4）。"
+      },
+      "mtr_show_latency": {
+        "description": "MTR 显示每跳延迟统计",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后在 MTR 路由追踪表格中显示每一跳的平均/最小/最大延迟（ms）；默认关闭。"
+      },
+      "mtr_show_loss": {
+        "description": "MTR 显示每跳丢包率",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后在 MTR 路由追踪表格中显示每一跳的丢包率百分比；默认关闭。"
+      },
+      "mtr_show_hop_isp": {
+        "description": "MTR 显示每跳机房/运营商名称",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭（每一跳仅显示地理位置）；开启后在每跳地理位置后额外附带机房/运营商名称与 ASN。"
+      },
+      "mtr_show_route_tag": {
+        "description": "MTR 识别三网骨干线路特征",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后自动依据 IP 段与 ASN 识别电信 CN2/163、联通 9929/169、移动 CMIN2/CMI 等骨干线路特征并在顶部汇总展示。"
+      },
+      "command_cooldown_seconds": {
+        "description": "单用户指令冷却时间（秒）",
+        "type": "int",
+        "default": 3,
+        "slider": {
+          "min": 0,
+          "max": 30,
+          "step": 1
+        },
+        "hint": "限制同一用户在触发一次网络诊断后再次发起的冷却间隔（0 表示不限制；--help 查询不受限制），防止群聊高频刷屏或耗尽公共 API 额度。"
       },
       "hide_private_mtr_hops": {
         "description": "隐藏 MTR 路径中的本地内网跳点 IP",

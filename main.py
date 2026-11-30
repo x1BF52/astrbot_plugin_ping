@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 import re
+import time
 from typing import Any
 
 import aiohttp
@@ -29,6 +31,8 @@ from .ping_service import (
     format_dns_result,
     format_help_message,
     format_mtr_result,
+    format_multihttp_result,
+    format_multimtr_result,
     format_multiping_result,
     format_ping_result,
     format_tcping_result,
@@ -46,6 +50,8 @@ _DEFAULT_MODE_TRIGGERS: dict[PingMode, tuple[str, ...]] = {
     "dns": ("/dns",),
     "tcping": ("/tcping", "/tcpping"),
     "multiping": ("/mping",),
+    "multimtr": ("/mmtr",),
+    "http": ("/http",),
 }
 _MODE_CONFIG_KEYS: dict[PingMode, str] = {
     "ping": "trigger_commands",
@@ -53,6 +59,8 @@ _MODE_CONFIG_KEYS: dict[PingMode, str] = {
     "dns": "dns_commands",
     "tcping": "tcping_commands",
     "multiping": "multiping_commands",
+    "multimtr": "mmtr_commands",
+    "http": "http_commands",
 }
 _HANDLER_TO_MODE: dict[str, PingMode] = {
     "ping_command": "ping",
@@ -60,10 +68,16 @@ _HANDLER_TO_MODE: dict[str, PingMode] = {
     "dns_command": "dns",
     "tcping_command": "tcping",
     "multiping_command": "multiping",
+    "multimtr_command": "multimtr",
+    "http_command": "http",
 }
 
 _MSG_ID_SUFFIX_RE = re.compile(r"\s*\[MSG_ID:[^\]]+\]\s*$")
-_MAX_CONCURRENT_PINGS = 5
+_MAX_CONCURRENT_LIGHT = 5
+_MAX_CONCURRENT_HEAVY = 2
+_COOLDOWN_CACHE_MAX = 512
+_ALL_MODES: tuple[PingMode, ...] = ("ping", "mtr", "dns", "tcping", "multiping", "multimtr", "http")
+_HEAVY_MODES = frozenset({"mtr", "multiping", "multimtr", "http"})
 _ACTIVE_PLUGIN: "PingPlugin | None" = None
 
 _BaseCustomFilter = getattr(filter, "CustomFilter", object)
@@ -86,6 +100,8 @@ class _RuntimeOptions:
     timeout_seconds: int
     block_local_ip: bool
     show_ip_location: bool
+    show_ip_isp: bool
+    city_name_zh: bool
     ip_geo_provider: str
     default_dns_server: str
     default_dns_label: str
@@ -103,7 +119,12 @@ class _RuntimeOptions:
     mtr_default_hops: int
     mtr_max_hops: int
     mtr_default_count: int
+    mtr_show_latency: bool
+    mtr_show_loss: bool
+    mtr_show_hop_isp: bool
+    mtr_show_route_tag: bool
     hide_private_mtr_hops: bool
+    command_cooldown_seconds: int
     default_tcp_port: int
     dns_only_default_servers: list[str]
     max_dns_servers: int
@@ -143,7 +164,9 @@ class PingPlugin(Star):
         self.config: dict[str, Any] = config if config is not None else {}
         self._session: aiohttp.ClientSession | None = None
         self._service = PingService(self._get_session)
-        self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_PINGS)
+        self._light_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LIGHT)
+        self._heavy_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAVY)
+        self._user_cooldowns: OrderedDict[str, float] = OrderedDict()
         self._last_synced_cmds: dict[str, tuple[str, ...]] | None = None
         _ACTIVE_PLUGIN = self
         self._sync_command_filters()
@@ -223,7 +246,7 @@ class PingPlugin(Star):
             adv.get("mtr_default_hops", 20), 20, min_val=1, max_val=mtr_max_hops
         )
         mtr_default_count = self._clamp_int(
-            adv.get("mtr_default_count", 3), 3, min_val=1, max_val=min(max_count, 10)
+            adv.get("mtr_default_count", 4), 4, min_val=1, max_val=min(max_count, 10)
         )
         default_tcp_port = self._clamp_int(
             adv.get("default_tcp_port", 80), 80, min_val=1, max_val=65535
@@ -254,12 +277,14 @@ class PingPlugin(Star):
         default_dns_label = parsed_dns.label if (parsed_dns and parsed_dns.is_custom) else ""
 
         return _RuntimeOptions(
-            use_markdown=bool(self.config.get("output_markdown", False)),
+            use_markdown=bool(self.config.get("output_markdown", True)),
             default_count=default_count,
             max_count=max_count,
             timeout_seconds=timeout_seconds,
             block_local_ip=bool(self.config.get("block_local_ip", True)),
             show_ip_location=bool(self.config.get("show_ip_location", True)),
+            show_ip_isp=bool(self.config.get("show_ip_isp", False)),
+            city_name_zh=bool(self.config.get("city_name_zh", True)),
             ip_geo_provider=str(self.config.get("ip_geo_provider") or "auto").strip(),
             default_dns_server=default_dns_server,
             default_dns_label=default_dns_label,
@@ -276,7 +301,14 @@ class PingPlugin(Star):
             mtr_default_hops=mtr_default_hops,
             mtr_max_hops=mtr_max_hops,
             mtr_default_count=mtr_default_count,
+            mtr_show_latency=bool(adv.get("mtr_show_latency", False)),
+            mtr_show_loss=bool(adv.get("mtr_show_loss", False)),
+            mtr_show_hop_isp=bool(adv.get("mtr_show_hop_isp", False)),
+            mtr_show_route_tag=bool(adv.get("mtr_show_route_tag", True)),
             hide_private_mtr_hops=bool(adv.get("hide_private_mtr_hops", True)),
+            command_cooldown_seconds=self._clamp_int(
+                adv.get("command_cooldown_seconds", 3), 3, min_val=0, max_val=30
+            ),
             default_tcp_port=default_tcp_port,
             dns_only_default_servers=dns_only_servers,
             max_dns_servers=max_dns_servers,
@@ -460,9 +492,7 @@ class PingPlugin(Star):
         *,
         only_mode: PingMode | None = None,
     ) -> tuple[PingMode, str] | None:
-        modes: tuple[PingMode, ...] = (
-            (only_mode,) if only_mode is not None else ("ping", "mtr", "dns", "tcping", "multiping")
-        )
+        modes: tuple[PingMode, ...] = (only_mode,) if only_mode is not None else _ALL_MODES
         pairs: list[tuple[PingMode, str]] = []
         for mode in modes:
             for trig in self._get_configured_triggers(mode):
@@ -536,6 +566,37 @@ class PingPlugin(Star):
                 break
         return ""
 
+    def _check_user_cooldown(self, event: AstrMessageEvent, cooldown_seconds: int) -> float:
+        """Check and update per-user cooldown; return remaining seconds (> 0 if throttled)."""
+        if cooldown_seconds <= 0:
+            return 0.0
+        sender_id = ""
+        try:
+            sender_id = str(event.get_sender_id() or "").strip()
+        except Exception:
+            sender_id = ""
+        if not sender_id:
+            sender_id = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if not sender_id:
+            return 0.0
+
+        now = time.monotonic()
+        # Purge expired entries opportunistically
+        while self._user_cooldowns:
+            oldest_key, oldest_exp = next(iter(self._user_cooldowns.items()))
+            if oldest_exp <= now or len(self._user_cooldowns) > _COOLDOWN_CACHE_MAX:
+                self._user_cooldowns.pop(oldest_key, None)
+            else:
+                break
+
+        expires_at = self._user_cooldowns.get(sender_id, 0.0)
+        if expires_at > now:
+            return round(expires_at - now, 1)
+
+        self._user_cooldowns[sender_id] = now + float(cooldown_seconds)
+        self._user_cooldowns.move_to_end(sender_id)
+        return 0.0
+
     # ------------------------------------------------------------------
     # Core execution handler
     # ------------------------------------------------------------------
@@ -582,6 +643,8 @@ class PingPlugin(Star):
                 dns_cmd=self._get_primary_trigger("dns"),
                 tcping_cmd=self._get_primary_trigger("tcping"),
                 multiping_cmd=self._get_primary_trigger("multiping"),
+                multimtr_cmd=self._get_primary_trigger("multimtr"),
+                http_cmd=self._get_primary_trigger("http"),
                 default_tcp_port=opts.default_tcp_port,
                 default_max_hops=opts.mtr_default_hops,
                 default_nodes=opts.multiping_default_nodes,
@@ -589,8 +652,18 @@ class PingPlugin(Star):
             yield self._make_text_result(event, help_text, use_markdown=opts.use_markdown)
             return
 
+        remaining_cd = self._check_user_cooldown(event, opts.command_cooldown_seconds)
+        if remaining_cd > 0:
+            yield self._make_text_result(
+                event,
+                f"请求过于频繁，请在 {remaining_cd:.1f} 秒后再试。",
+                use_markdown=opts.use_markdown,
+            )
+            return
+
+        sem = self._heavy_semaphore if req.mode in _HEAVY_MODES else self._light_semaphore
         try:
-            async with self._semaphore:
+            async with sem:
                 if req.mode == "tcping":
                     tcp_res = await self._service.execute_tcping(
                         req,
@@ -603,6 +676,7 @@ class PingPlugin(Star):
                         ip_geo_provider=opts.ip_geo_provider,
                         ip_geo_timeout=opts.ip_geo_timeout,
                         geo_proxy=opts.geo_proxy,
+                        city_name_zh=opts.city_name_zh,
                         default_dns_server=opts.default_dns_server,
                         dns_timeout=opts.dns_timeout,
                     )
@@ -610,6 +684,7 @@ class PingPlugin(Star):
                         tcp_res,
                         use_markdown=opts.use_markdown,
                         show_ip_location=opts.show_ip_location,
+                        show_ip_isp=opts.show_ip_isp,
                         show_resolved_ip_list=opts.show_resolved_ip_list,
                         show_per_packet_rtt=opts.show_per_packet_rtt,
                     )
@@ -623,6 +698,7 @@ class PingPlugin(Star):
                         ip_geo_provider=opts.ip_geo_provider,
                         ip_geo_timeout=opts.ip_geo_timeout,
                         geo_proxy=opts.geo_proxy,
+                        city_name_zh=opts.city_name_zh,
                         default_dns_servers=opts.dns_only_default_servers,
                         max_dns_servers=opts.max_dns_servers,
                         dns_timeout=opts.dns_timeout,
@@ -631,6 +707,7 @@ class PingPlugin(Star):
                         dns_res,
                         use_markdown=opts.use_markdown,
                         show_ip_location=opts.show_ip_location,
+                        show_ip_isp=opts.show_ip_isp,
                     )
                 elif req.mode == "mtr":
                     mtr_res = await self._service.execute_mtr(
@@ -646,6 +723,7 @@ class PingPlugin(Star):
                         ip_geo_provider=opts.ip_geo_provider,
                         ip_geo_timeout=opts.ip_geo_timeout,
                         geo_proxy=opts.geo_proxy,
+                        city_name_zh=opts.city_name_zh,
                         mtr_backend=opts.mtr_backend,
                         default_dns_server=opts.default_dns_server,
                         dns_timeout=opts.dns_timeout,
@@ -654,6 +732,11 @@ class PingPlugin(Star):
                         mtr_res,
                         use_markdown=opts.use_markdown,
                         show_ip_location=opts.show_ip_location,
+                        show_ip_isp=opts.show_ip_isp,
+                        show_latency=opts.mtr_show_latency,
+                        show_loss=opts.mtr_show_loss,
+                        show_hop_isp=opts.mtr_show_hop_isp,
+                        show_route_tag=opts.mtr_show_route_tag,
                     )
                 elif req.mode == "multiping":
                     mp_res = await self._service.execute_multiping(
@@ -672,6 +755,53 @@ class PingPlugin(Star):
                     formatted = format_multiping_result(
                         mp_res,
                         use_markdown=opts.use_markdown,
+                        city_name_zh=opts.city_name_zh,
+                    )
+                elif req.mode == "multimtr":
+                    mmtr_res = await self._service.execute_multimtr(
+                        req,
+                        default_nodes=min(3, opts.multiping_default_nodes),
+                        max_nodes=min(6, opts.multiping_max_nodes),
+                        default_locations=opts.multiping_default_locations,
+                        multiping_timeout=max(opts.multiping_timeout, 25),
+                        block_local_ip=opts.block_local_ip,
+                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                        allowed_targets=opts.allowed_targets,
+                        show_ip_location=opts.show_ip_location,
+                        ip_geo_provider=opts.ip_geo_provider,
+                        ip_geo_timeout=opts.ip_geo_timeout,
+                        geo_proxy=opts.geo_proxy,
+                        city_name_zh=opts.city_name_zh,
+                        globalping_token=opts.globalping_token,
+                    )
+                    formatted = format_multimtr_result(
+                        mmtr_res,
+                        use_markdown=opts.use_markdown,
+                        city_name_zh=opts.city_name_zh,
+                        show_ip_location=opts.show_ip_location,
+                        show_latency=opts.mtr_show_latency,
+                        show_loss=opts.mtr_show_loss,
+                        show_hop_isp=opts.mtr_show_hop_isp,
+                        show_route_tag=opts.mtr_show_route_tag,
+                    )
+                elif req.mode == "http":
+                    http_res = await self._service.execute_http_probe(
+                        req,
+                        multiping_provider=opts.multiping_provider,
+                        default_nodes=opts.multiping_default_nodes,
+                        max_nodes=opts.multiping_max_nodes,
+                        default_locations=opts.multiping_default_locations,
+                        multiping_timeout=opts.multiping_timeout,
+                        block_local_ip=opts.block_local_ip,
+                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                        allowed_targets=opts.allowed_targets,
+                        geo_proxy=opts.geo_proxy,
+                        globalping_token=opts.globalping_token,
+                    )
+                    formatted = format_multihttp_result(
+                        http_res,
+                        use_markdown=opts.use_markdown,
+                        city_name_zh=opts.city_name_zh,
                     )
                 else:
                     result = await self._service.execute_ping(
@@ -684,6 +814,7 @@ class PingPlugin(Star):
                         ip_geo_provider=opts.ip_geo_provider,
                         ip_geo_timeout=opts.ip_geo_timeout,
                         geo_proxy=opts.geo_proxy,
+                        city_name_zh=opts.city_name_zh,
                         ping_backend=opts.ping_backend,
                         default_dns_server=opts.default_dns_server,
                         dns_timeout=opts.dns_timeout,
@@ -692,6 +823,7 @@ class PingPlugin(Star):
                         result,
                         use_markdown=opts.use_markdown,
                         show_ip_location=opts.show_ip_location,
+                        show_ip_isp=opts.show_ip_isp,
                         show_resolved_ip_list=opts.show_resolved_ip_list,
                         show_per_packet_rtt=opts.show_per_packet_rtt,
                     )
@@ -744,16 +876,34 @@ class PingPlugin(Star):
 
     @filter.command("mping")
     async def multiping_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """公共 API 全球多节点 Ping 快捷指令（默认 /mping）。"""
+        """公共 API 全球多节点 Ping / TCPing 快捷指令（默认 /mping）。"""
         self._sync_command_filters()
         if not self._is_registered_command_allowed(event, mode="multiping"):
             return
         async for res in self._handle_ping(event, str(args or ""), default_mode="multiping"):
             yield res
 
+    @filter.command("mmtr")
+    async def multimtr_command(self, event: AstrMessageEvent, args: GreedyStr):
+        """Globalping 全球多节点远程 MTR 快捷指令（默认 /mmtr）。"""
+        self._sync_command_filters()
+        if not self._is_registered_command_allowed(event, mode="multimtr"):
+            return
+        async for res in self._handle_ping(event, str(args or ""), default_mode="multimtr"):
+            yield res
+
+    @filter.command("http")
+    async def http_command(self, event: AstrMessageEvent, args: GreedyStr):
+        """公共 API 全球多节点 HTTP/HTTPS 测速快捷指令（默认 /http）。"""
+        self._sync_command_filters()
+        if not self._is_registered_command_allowed(event, mode="http"):
+            return
+        async for res in self._handle_ping(event, str(args or ""), default_mode="http"):
+            yield res
+
     @_custom_filter_decorator(_DynamicWakeFilter)
     async def custom_wake_ping(self, event: AstrMessageEvent):
-        """响应用户在配置中自定义的 Ping / MTR / DNS / TCPing / 多节点触发词。"""
+        """响应用户在配置中自定义的 Ping / MTR / DNS / TCPing / 多节点 / HTTP 触发词。"""
         matched = (
             event.get_extra("_ping_custom_trigger")
             if hasattr(event, "get_extra")
@@ -764,9 +914,7 @@ class PingPlugin(Star):
             if hasattr(event, "get_extra")
             else "ping"
         )
-        mode: PingMode = (
-            mode_raw if mode_raw in {"ping", "mtr", "dns", "tcping", "multiping"} else "ping"
-        )
+        mode: PingMode = mode_raw if mode_raw in _ALL_MODES else "ping"
         if not isinstance(matched, str) or not matched:
             return
         raw_args = self._extract_custom_trigger_args(event, matched)

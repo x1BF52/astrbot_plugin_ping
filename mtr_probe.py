@@ -10,7 +10,7 @@ import json
 import os
 import re
 import secrets
-import select
+import selectors
 import shutil
 import socket
 import struct
@@ -18,6 +18,7 @@ import sys
 import time
 from typing import Any, Literal
 
+from .geo_lookup import IpGeoInfo
 from .icmp_probe import build_icmp_echo_packet, decode_process_output
 from .security import classify_blocked_ip, strip_ip_zone
 
@@ -73,6 +74,9 @@ class MtrHop:
     stdev_ms: float | None = None
     rtts_ms: list[float] = field(default_factory=list)
     masked: bool = False
+    geo: IpGeoInfo | None = None
+    asn: str = ""
+    route_tag: str = ""
 
 
 def _compute_hop_stats(hop_num: int, ip: str, sent: int, rtts_ms: list[float]) -> MtrHop:
@@ -276,46 +280,13 @@ def _run_builtin_mtr_sync(
         hop_rtts: dict[int, list[float]] = {}
         reached_hop: int | None = None
 
-        def _send_and_collect(ttls: list[int], round_idx: int) -> None:
+        def _drain_ready_replies(pending: dict[int, tuple[int, float]]) -> None:
             nonlocal reached_hop
-            pending: dict[int, tuple[int, float]] = {}
-            for ttl in ttls:
-                seq = ((ttl & 0xFF) << 8) | (round_idx & 0xFF)
-                payload = b"AMTR" + nonce + struct.pack("!HH", ttl, round_idx)
-                pkt = build_icmp_echo_packet(
-                    is_ipv6=is_ipv6,
-                    ident=ident,
-                    seq=seq,
-                    payload=payload,
-                )
-                try:
-                    _set_socket_ttl(sock, ttl, is_ipv6=is_ipv6)
-                    send_ts = time.perf_counter()
-                    sock.sendto(pkt, target_sockaddr)
-                except OSError:
-                    continue
-                hop_sent[ttl] = hop_sent.get(ttl, 0) + 1
-                pending[seq] = (ttl, send_ts)
-                time.sleep(0.01)
-
-            if not pending:
-                return
-
-            deadline = time.perf_counter() + per_hop_timeout
             while pending:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    break
-                try:
-                    readable, _, _ = select.select([sock], [], [], remaining)
-                except OSError:
-                    break
-                if not readable:
-                    break
                 try:
                     raw_data, sender_addr = sock.recvfrom(4096)
                 except BlockingIOError:
-                    continue
+                    break
                 except OSError:
                     break
                 recv_ts = time.perf_counter()
@@ -340,6 +311,46 @@ def _run_builtin_mtr_sync(
                     if reached_hop is None or ttl < reached_hop:
                         reached_hop = ttl
 
+        def _send_and_collect(probes: list[tuple[int, int]]) -> None:
+            pending: dict[int, tuple[int, float]] = {}
+            for ttl, round_idx in probes:
+                seq = ((ttl & 0xFF) << 8) | (round_idx & 0xFF)
+                payload = b"AMTR" + nonce + struct.pack("!HH", ttl, round_idx)
+                pkt = build_icmp_echo_packet(
+                    is_ipv6=is_ipv6,
+                    ident=ident,
+                    seq=seq,
+                    payload=payload,
+                )
+                try:
+                    _set_socket_ttl(sock, ttl, is_ipv6=is_ipv6)
+                    send_ts = time.perf_counter()
+                    sock.sendto(pkt, target_sockaddr)
+                except OSError:
+                    continue
+                hop_sent[ttl] = hop_sent.get(ttl, 0) + 1
+                pending[seq] = (ttl, send_ts)
+                _drain_ready_replies(pending)
+                time.sleep(0.008)
+
+            if not pending:
+                return
+
+            deadline = time.perf_counter() + per_hop_timeout
+            try:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(sock, selectors.EVENT_READ)
+                    while pending:
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0:
+                            break
+                        events = sel.select(timeout=remaining)
+                        if not events:
+                            break
+                        _drain_ready_replies(pending)
+            except OSError:
+                pass
+
         # Phase 1: Discovery in small batches of 5 TTLs
         batch_size = 5
         last_responsive_ttl = 0
@@ -347,9 +358,9 @@ def _run_builtin_mtr_sync(
         discovered_limit = max_hops
 
         for start_ttl in range(1, max_hops + 1, batch_size):
-            batch = list(range(start_ttl, min(start_ttl + batch_size, max_hops + 1)))
-            _send_and_collect(batch, 1)
-            for ttl in batch:
+            batch = [(ttl, 1) for ttl in range(start_ttl, min(start_ttl + batch_size, max_hops + 1))]
+            _send_and_collect(batch)
+            for ttl, _ in batch:
                 if ttl in hop_ips:
                     last_responsive_ttl = ttl
                     consecutive_silent = 0
@@ -362,9 +373,14 @@ def _run_builtin_mtr_sync(
                 discovered_limit = min(max_hops, max(last_responsive_ttl + 2, 5))
                 break
 
-        # Phase 2: Additional rounds across discovered hops
-        for round_idx in range(2, count + 1):
-            _send_and_collect(list(range(1, discovered_limit + 1)), round_idx)
+        # Phase 2: Pipeline all remaining rounds across discovered hops in one collect pass
+        remaining_probes = [
+            (ttl, round_idx)
+            for round_idx in range(2, count + 1)
+            for ttl in range(1, discovered_limit + 1)
+        ]
+        if remaining_probes:
+            _send_and_collect(remaining_probes)
 
         hops: list[MtrHop] = []
         for ttl in range(1, discovered_limit + 1):
@@ -740,7 +756,7 @@ async def run_builtin_mtr(
     *,
     is_ipv6: bool,
     max_hops: int = 20,
-    count: int = 3,
+    count: int = 4,
     timeout_seconds: int = 2,
 ) -> dict[str, Any]:
     """Run the pure-Python MTR engine in a worker thread with an overall timeout cap."""
@@ -772,7 +788,7 @@ async def run_mtr_probe(
     *,
     is_ipv6: bool,
     max_hops: int = 20,
-    count: int = 3,
+    count: int = 4,
     timeout_seconds: int = 2,
     mtr_backend: MtrBackendMode = "auto",
 ) -> dict[str, Any]:

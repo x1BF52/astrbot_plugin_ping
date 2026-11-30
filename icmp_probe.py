@@ -9,7 +9,7 @@ import locale
 import os
 import re
 import secrets
-import select
+import selectors
 import shutil
 import socket
 import struct
@@ -375,10 +375,12 @@ def _run_builtin_icmp_sync(
                     if remaining <= 0:
                         break
                     try:
-                        readable, _, _ = select.select([sock], [], [], remaining)
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(sock, selectors.EVENT_READ)
+                            events = sel.select(timeout=remaining)
                     except OSError:
                         break
-                    if not readable:
+                    if not events:
                         break
 
                     try:
