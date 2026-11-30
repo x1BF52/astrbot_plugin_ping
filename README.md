@@ -1,6 +1,6 @@
 # astrbot_plugin_ping
 
-面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的全能网络诊断插件，集成本地 **ICMP Ping**、**TCPing 端口握手测速**、**MTR 路由追踪（含可选三网线路识别）**、**仅 DNS 模式（多 DNS / 多次解析对比）** 以及 **公共 API 国内三网 / 全球多节点 Ping、任意端口 TCPing、远程 MTR 与 HTTP 测速**。默认开启 Markdown 输出（适配 QQ 机器人等平台），支持 `/ping` 主指令及 `/mtr`、`/dns`、`/tcping`（`/tcpping`）、`/mping`、`/mtcping`（`/mtcpping`）、`/cnping`、`/mmtr`、`/cnmtr`、`/http` 快捷指令（均可在 WebUI 配置页自定义或清空禁用）。
+面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的全能网络诊断插件，集成本地 **ICMP Ping**、**TCPing 端口握手测速**、**MTR 路由追踪（含可选三网线路识别）**、**仅 DNS 模式（多 DNS / 多次解析对比）** 以及 **公共 API 国内三网 / 全球多节点 Ping、任意端口 TCPing、远程 MTR 与 HTTP 测速**。默认开启 Markdown 输出（适配 QQ 机器人等平台），支持 `/ping` 主指令及 `/mtr`、`/dns`、`/tcping`（`/tcpping`）、`/mping`、`/mtcping`（`/mtcpping`）、`/cnping`、`/mmtr`、`/cnmtr`、`/http` 快捷指令（均可在 AstrBot 插件配置页自定义或清空禁用）。
 
 ## 功能特性
 
@@ -28,12 +28,12 @@
 - **本地/内网/保留 IP 安全拦截（默认开启）**：
   - 自动拦截回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.local`）、私有内网（`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`）、链路本地与云元数据网段（`169.254/16`、`fe80::/10`）、CGNAT（`100.64/10`）及 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`），防 DNS 重绑定与单次 `-d` DNS SSRF。
 - **可选 IP 地理位置回传 & Markdown 输出开关**：
-  - 并发异步查询目标 IP 与 MTR 每跳 IP 归属地（`ip-api.com` / `ipwho.is` / `ipinfo.io` 自动容错 + TTL 缓存 + 批量查询）；默认仅显示地理位置，Ping 运营商名称（`show_ip_isp`）与城市中文翻译（`city_name_zh`）均可在后台独立开关。
-  - 可在 WebUI 一键切换纯文本 / Markdown 输出并同步设置 `use_markdown` 标记。
+  - 并发异步查询目标 IP 与 MTR 每跳 IP 归属地（`ip-api.com` / `ipwho.is` / `ipinfo.io` 自动容错 + TTL 缓存 + 批量查询）；本地 Ping / TCPing / DNS 默认开启运营商与 ASN 显示（`show_ip_isp`），MTR 与多节点探测默认仅显示地理位置，城市中文翻译（`city_name_zh`）默认开启，均可在插件配置页独立开关。
+  - 可在 AstrBot 插件配置页一键切换纯文本 / Markdown 输出并同步设置 `use_markdown` 标记。
 
 ## 安装与更新
 
-### 方式一：通过 AstrBot WebUI 从 GitHub 安装（推荐）
+### 方式一：通过 AstrBot 管理面板从 GitHub 安装（推荐）
 
 1. 打开 AstrBot 管理面板，进入 **插件 → 已安装**（或点击右下角 **安装插件 `+`**）。
 2. 选择通过 GitHub 仓库链接安装，输入：
@@ -103,7 +103,7 @@ git clone https://github.com/x1BF52/astrbot_plugin_ping.git
 | `/mping --provider check-host example.com` | 指定使用 Check-Host.net 接口（附带在线报告链接） |
 | `/http -l CN,HK,JP,US https://www.cloudflare.com` | 全球多节点测试 HTTP/HTTPS 状态码与 DNS/TCP/TLS/TTFB 耗时 |
 
-## 主要配置说明（WebUI 可视化配置）
+## 主要配置说明（AstrBot 插件配置页）
 
 | 配置项 | 默认值 | 生效范围与说明 |
 | --- | --- | --- |
@@ -176,7 +176,7 @@ astrbot_plugin_ping/
 ├── localization.py        # 国家/地区/城市与常见运营商中文化映射
 ├── route_classifier.py    # 依据 IP 段与 ASN 的三网骨干线路特征识别（CN2/163/9929/CMIN2 等）
 ├── formatting.py          # 统一的纯文本 / Markdown 输出、东亚字符列对齐与各模式帮助排版
-├── _conf_schema.json      # AstrBot WebUI 可视化配置 Schema
+├── _conf_schema.json      # AstrBot 插件配置页 Schema
 ├── metadata.yaml          # 插件元数据
 ├── requirements.txt       # Python 依赖（aiohttp>=3.9.0）
 └── tests/                 # 离线单元测试与模拟 AstrBot 集成测试
