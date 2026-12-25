@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+import logging
 import re
 import time
 from typing import Any, Literal
@@ -13,20 +14,40 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 
 from .dns_resolver import IpVersionMode
-from .localization import COUNTRY_ZH, format_node_location
+from .domestic_matrix import (
+    ALL_CN_CARRIER_ASNS,
+    REGION_CITY_PRIORITY,
+    CnMatrixReport,
+    CnSlot,
+    build_cn_matrix_plan,
+    classify_cn_region,
+    populate_cn_matrix,
+)
+from .localization import (
+    CM_ASNS,
+    COUNTRY_ZH,
+    CT_ASNS,
+    CU_ASNS,
+    classify_cn_carrier,
+    format_node_location,
+    parse_asn_number,
+)
 from .mtr_probe import MtrHop
 from .route_classifier import classify_hop_route, normalize_asn, summarize_route_path
+
+_logger = logging.getLogger(__name__)
 
 MultiPingProviderMode = Literal["auto", "globalping", "check-host"]
 
 _GLOBALPING_BASE = "https://api.globalping.io/v1/measurements"
 _GLOBALPING_PROBES_URL = "https://api.globalping.io/v1/probes"
-_PROBES_CACHE_TTL_SECONDS = 300.0
+_PROBES_CACHE_TTL_SECONDS = 900.0
+_PROBES_FAILURE_COOLDOWN_SECONDS = 30.0
 _CHECKHOST_PING_URL = "https://check-host.net/check-ping"
 _CHECKHOST_TCP_URL = "https://check-host.net/check-tcp"
 _CHECKHOST_HTTP_URL = "https://check-host.net/check-http"
 _CHECKHOST_RESULT_URL = "https://check-host.net/check-result"
-_USER_AGENT = "astrbot-plugin-ping/1.4 (+https://github.com/x1BF52/astrbot_plugin_ping)"
+_USER_AGENT = "astrbot-plugin-ping/1.6 (+https://github.com/x1BF52/astrbot_plugin_ping)"
 
 _COUNTRY_ZH = COUNTRY_ZH
 
@@ -70,7 +91,7 @@ _LOCATION_PRESETS: dict[str, tuple[str, ...]] = {
     "南京": ("Nanjing+eyeball-network",),
     "广州": ("Guangzhou+eyeball-network",),
     "东莞": ("Dongguan+eyeball-network",),
-    "深圳": ("Shenzhen",),
+    "深圳": ("Shenzhen+eyeball-network",),
     "成都": ("Chengdu+eyeball-network",),
     "武汉": ("Wuhan+eyeball-network",),
     "香港": ("HK",),
@@ -151,6 +172,8 @@ class MultiPingNodeResult:
     avg_ms: float | None = None
     max_ms: float | None = None
     error_message: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 @dataclass
@@ -168,6 +191,9 @@ class MultiPingResult:
     report_url: str = ""
     error_message: str = ""
     block_reason: str = ""
+    note: str = ""
+    group_by_carrier: bool = False
+    cn_matrix: CnMatrixReport | None = None
 
 
 @dataclass
@@ -203,6 +229,8 @@ class MultiMtrResult:
     unique_ips: list[str] = field(default_factory=list)
     error_message: str = ""
     block_reason: str = ""
+    note: str = ""
+    group_by_carrier: bool = False
 
 
 @dataclass
@@ -243,6 +271,7 @@ class MultiHttpResult:
     report_url: str = ""
     error_message: str = ""
     block_reason: str = ""
+    note: str = ""
 
 
 def parse_location_list(raw: Any) -> list[str]:
@@ -265,9 +294,24 @@ def parse_location_list(raw: Any) -> list[str]:
     return items
 
 
+_CT_ASNS = CT_ASNS
+_CU_ASNS = CU_ASNS
+_CM_ASNS = CM_ASNS
+_ALL_CN_CARRIER_ASNS = ALL_CN_CARRIER_ASNS
+_REGION_CITY_PRIORITY = REGION_CITY_PRIORITY
+_ALL_CN_LOCATION_TOKENS = _CN_LOCATION_TOKENS | frozenset(REGION_CITY_PRIORITY.keys())
+
+
 def _is_cn_location(loc: str) -> bool:
-    head = loc.split("+", 1)[0].strip().lower()
-    return head == CN_MATRIX_TOKEN or head in _CN_LOCATION_TOKENS
+    parts = [p.strip() for p in loc.split("+") if p.strip()]
+    if not parts:
+        return False
+    head = parts[0].lower()
+    if head == CN_MATRIX_TOKEN or head in _ALL_CN_LOCATION_TOKENS:
+        return True
+    if parse_asn_number(parts[0]) in _ALL_CN_CARRIER_ASNS:
+        return True
+    return False
 
 
 def _is_cn_specific_location(loc: str) -> bool:
@@ -277,94 +321,11 @@ def _is_cn_specific_location(loc: str) -> bool:
     return low not in {"cn", "china"}
 
 
-_CT_ASNS = frozenset({4134, 4809, 4812, 4847, 58466, 134762, 134764, 134770, 134774, 136188})
-_CU_ASNS = frozenset({4837, 4808, 9929, 10099, 17621, 17622, 17623, 17816})
-_CM_ASNS = frozenset({9808, 58807, 58453, 24400, 24445, 56040, 56041, 56042, 56044, 56045, 56046, 56047, 56048})
-
-_REGION_CITY_PRIORITY: dict[str, tuple[str, int]] = {
-    # North (华北 / 北方, Beijing first)
-    "beijing": ("north", 0),
-    "tianjin": ("north", 1),
-    "shijiazhuang": ("north", 2),
-    "langfang": ("north", 2),
-    "baoding": ("north", 2),
-    "tangshan": ("north", 2),
-    "dalian": ("north", 3),
-    "shenyang": ("north", 3),
-    "jinan": ("north", 3),
-    "qingdao": ("north", 3),
-    "zhengzhou": ("north", 4),
-    "puyang": ("north", 4),
-    "taiyuan": ("north", 4),
-    "xi'an": ("north", 4),
-    "xian": ("north", 4),
-    "harbin": ("north", 5),
-    "changchun": ("north", 5),
-    # East (华东, Shanghai first)
-    "shanghai": ("east", 0),
-    "suzhou": ("east", 1),
-    "wuxi": ("east", 1),
-    "hangzhou": ("east", 1),
-    "nanjing": ("east", 1),
-    "ningbo": ("east", 2),
-    "changzhou": ("east", 2),
-    "nantong": ("east", 2),
-    "jiaxing": ("east", 2),
-    "hefei": ("east", 2),
-    "wuhu": ("east", 2),
-    "fuzhou": ("east", 3),
-    "xiamen": ("east", 3),
-    "nanchang": ("east", 3),
-    "wuhan": ("east", 4),
-    # South (华南, Guangzhou first)
-    "guangzhou": ("south", 0),
-    "shenzhen": ("south", 1),
-    "dongguan": ("south", 1),
-    "foshan": ("south", 1),
-    "zhuhai": ("south", 1),
-    "huizhou": ("south", 2),
-    "zhongshan": ("south", 2),
-    "jiangmen": ("south", 2),
-    "shantou": ("south", 2),
-    "guilin": ("south", 3),
-    "nanning": ("south", 3),
-    "changsha": ("south", 3),
-    "haikou": ("south", 3),
-    "chengdu": ("south", 4),
-    "chongqing": ("south", 4),
-    "kunming": ("south", 4),
-    "guiyang": ("south", 4),
-}
-
-
 def _classify_cn_probe_carrier(asn: int, network: str) -> str:
-    if asn in _CT_ASNS:
-        return "ct"
-    if asn in _CU_ASNS:
-        return "cu"
-    if asn in _CM_ASNS:
-        return "cm"
-    low = (network or "").lower()
-    if "telecom" in low or "chinanet" in low:
-        return "ct"
-    if "unicom" in low or "china169" in low:
-        return "cu"
-    if "mobile" in low or "cmnet" in low:
-        return "cm"
-    return ""
+    return classify_cn_carrier(asn, network)
 
 
-def _classify_cn_probe_region(city: str, lat: float | None, lon: float | None) -> tuple[str, int]:
-    low = (city or "").strip().lower()
-    if low in _REGION_CITY_PRIORITY:
-        return _REGION_CITY_PRIORITY[low]
-    if lat is not None:
-        if lat >= 34.5:
-            return "north", 6
-        if lat >= 27.0 and (lon is None or lon >= 113.0):
-            return "east", 6
-        return "south", 6
-    return "south", 9
+_classify_cn_probe_region = classify_cn_region
 
 
 def select_cn_matrix_locations(
@@ -372,58 +333,23 @@ def select_cn_matrix_locations(
     *,
     max_slots: int = 9,
 ) -> list[str]:
-    """Select up to 9 live non-IDC (eyeball-network) CN probes across 3 regions x 3 ISPs.
-
-    Regions: north (Beijing & nearby), east (Shanghai & nearby), south (Guangzhou & nearby).
-    Carriers: ct (China Telecom), cu (China Unicom), cm (China Mobile).
-    Offline slots are skipped automatically so Globalping never rejects the whole batch with 422.
-    """
-    candidates: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
-    for probe in probes:
-        if not isinstance(probe, dict):
-            continue
-        loc = probe.get("location")
-        if not isinstance(loc, dict) or str(loc.get("country") or "").upper() != "CN":
-            continue
-        tags = probe.get("tags")
-        if not isinstance(tags, list) or "eyeball-network" not in tags:
-            continue
-        city = str(loc.get("city") or "").strip()
-        asn_raw = loc.get("asn")
-        if not city or not isinstance(asn_raw, int) or asn_raw <= 0:
-            continue
-        carrier = _classify_cn_probe_carrier(asn_raw, str(loc.get("network") or ""))
-        if not carrier:
-            continue
-        lat = _parse_float(loc.get("latitude"))
-        lon = _parse_float(loc.get("longitude"))
-        region, prio = _classify_cn_probe_region(city, lat, lon)
-        candidates.setdefault((region, carrier), []).append((prio, city, asn_raw))
-
-    selected: list[str] = []
-    seen_city_asn: set[tuple[str, int]] = set()
-    for region in ("north", "east", "south"):
-        for carrier in ("ct", "cu", "cm"):
-            slot_list = candidates.get((region, carrier))
-            if not slot_list:
-                continue
-            slot_list.sort(key=lambda item: (item[0], item[1], item[2]))
-            for _prio, city, asn in slot_list:
-                key = (city.lower(), asn)
-                if key in seen_city_asn:
-                    continue
-                seen_city_asn.add(key)
-                selected.append(f"{city}+AS{asn}+eyeball-network")
-                break
-            if len(selected) >= max_slots:
-                return selected
-    return selected
+    """Select up to 9 live CN probes across 3 gateway regions x 3 ISPs (thin wrapper over CnMatrix)."""
+    if max_slots <= 0:
+        return []
+    _plan, magic_locs = build_cn_matrix_plan(probes, max_slots=max_slots)
+    return magic_locs
 
 
 def _aggregate_node_status(nodes: list[Any]) -> tuple[bool, str]:
     any_ok = any(n.ok for n in nodes)
     all_ok = all(n.ok for n in nodes)
-    return any_ok, ("ok" if all_ok else ("partial" if any_ok else "timeout"))
+    if all_ok:
+        return True, "ok"
+    if any_ok:
+        return True, "partial"
+    if any(getattr(n, "status", "") == "http_error" for n in nodes):
+        return False, "http_error"
+    return False, "timeout"
 
 
 def _format_node_location(country: str, city: str, *, city_name_zh: bool = True) -> str:
@@ -470,21 +396,38 @@ def _extract_probe_meta(probe: dict[str, Any]) -> tuple[str, str, str, str]:
     return country, city, network, asn_label
 
 
-def _extract_checkhost_meta(meta: Any) -> tuple[str, str, str]:
+def _extract_checkhost_meta(meta: Any) -> tuple[str, str, str, str]:
+    """Extract (country, city, network, asn) from Check-Host node metadata."""
     country = ""
     city = ""
     network = ""
+    asn = ""
     if isinstance(meta, list):
         cc = str(meta[0] or "").strip().upper() if len(meta) > 0 else ""
         country = cc or (str(meta[1] or "").strip() if len(meta) > 1 else "")
         city = str(meta[2] or "").strip() if len(meta) > 2 else ""
-        network = str(meta[4] or "").strip() if len(meta) > 4 else ""
-    return country, city, network
+        raw_net = str(meta[4] or "").strip() if len(meta) > 4 else ""
+        if raw_net:
+            norm_asn = normalize_asn(raw_net)
+            if norm_asn and re.fullmatch(r"(?:AS[\s\-]*)?[0-9]+", raw_net, re.IGNORECASE):
+                asn = norm_asn
+            else:
+                network = raw_net
+                if norm_asn:
+                    asn = norm_asn
+    return country, city, network, asn
 
 
 def _parse_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
     if isinstance(val, int | float):
         return round(float(val), 2)
+    if isinstance(val, str):
+        try:
+            return round(float(val.strip()), 2)
+        except ValueError:
+            return None
     return None
 
 
@@ -502,6 +445,8 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
         res = entry.get("result") if isinstance(entry.get("result"), dict) else {}
 
         country, city, network, asn_label = _extract_probe_meta(probe)
+        probe_lat = _parse_float(probe.get("latitude"))
+        probe_lon = _parse_float(probe.get("longitude"))
         resolved_ip = str(res.get("resolvedAddress") or "").strip()
         res_status = str(res.get("status") or "").strip().lower()
         stats = res.get("stats") if isinstance(res.get("stats"), dict) else {}
@@ -553,6 +498,10 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
             node_status = "timeout"
             ok = False
             err_msg = "100% 丢包 / 超时"
+        elif res_status == "finished":
+            node_status = "failed"
+            ok = False
+            err_msg = "节点未返回有效延迟数据"
         else:
             node_status = "failed"
             ok = False
@@ -576,6 +525,8 @@ def parse_globalping_response(data: dict[str, Any]) -> list[MultiPingNodeResult]
                 avg_ms=round(avg_ms, 2) if avg_ms is not None else None,
                 max_ms=round(max_ms, 2) if max_ms is not None else None,
                 error_message=err_msg,
+                latitude=probe_lat,
+                longitude=probe_lon,
             )
         )
     return _sort_nodes(nodes)
@@ -695,9 +646,14 @@ def parse_globalping_http_response(data: dict[str, Any]) -> list[MultiHttpNodeRe
         total_ms = _parse_float(timings.get("total"))
 
         if res_status == "finished" and status_code is not None:
-            ok = True
-            node_status = "ok"
-            err_msg = ""
+            if status_code < 400:
+                ok = True
+                node_status = "ok"
+                err_msg = ""
+            else:
+                ok = False
+                node_status = "http_error"
+                err_msg = f"HTTP {status_code}" + (f" {status_text}" if status_text else "")
         else:
             ok = False
             node_status = "failed"
@@ -735,7 +691,7 @@ def parse_checkhost_results(
     """Parse Check-Host.net /check-result JSON for ping or tcp checks."""
     nodes: list[MultiPingNodeResult] = []
     for node_id, meta in nodes_meta.items():
-        country, city, network = _extract_checkhost_meta(meta)
+        country, city, network, asn = _extract_checkhost_meta(meta)
         raw_val = results_map.get(node_id)
         if raw_val is None:
             nodes.append(
@@ -744,6 +700,7 @@ def parse_checkhost_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     ok=False,
                     status="timeout",
                     error_message="节点响应超时",
@@ -761,6 +718,7 @@ def parse_checkhost_results(
                         country=country,
                         city=city,
                         network=network,
+                        asn=asn,
                         ok=False,
                         status="failed",
                         error_message=str(tcp_entry.get("error") or "连接失败")[:60],
@@ -777,6 +735,7 @@ def parse_checkhost_results(
                             country=country,
                             city=city,
                             network=network,
+                            asn=asn,
                             resolved_ip=resolved_ip,
                             ok=True,
                             status="ok",
@@ -795,6 +754,7 @@ def parse_checkhost_results(
                             country=country,
                             city=city,
                             network=network,
+                            asn=asn,
                             ok=False,
                             status="timeout",
                             error_message="节点响应异常",
@@ -816,6 +776,7 @@ def parse_checkhost_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     ok=False,
                     status="failed",
                     error_message="域名解析失败或目标不可达",
@@ -852,6 +813,7 @@ def parse_checkhost_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     resolved_ip=resolved_ip,
                     ok=True,
                     status=status,
@@ -870,6 +832,7 @@ def parse_checkhost_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     resolved_ip=resolved_ip,
                     ok=False,
                     status="timeout",
@@ -890,7 +853,7 @@ def parse_checkhost_http_results(
     """Parse Check-Host.net /check-result JSON for HTTP checks."""
     nodes: list[MultiHttpNodeResult] = []
     for node_id, meta in nodes_meta.items():
-        country, city, network = _extract_checkhost_meta(meta)
+        country, city, network, asn = _extract_checkhost_meta(meta)
         raw_val = results_map.get(node_id)
         if raw_val is None:
             nodes.append(
@@ -899,6 +862,7 @@ def parse_checkhost_http_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     ok=False,
                     status="timeout",
                     error_message="节点响应超时",
@@ -917,6 +881,7 @@ def parse_checkhost_http_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     ok=False,
                     status="failed",
                     error_message="HTTP 请求失败",
@@ -931,27 +896,32 @@ def parse_checkhost_http_results(
         ip_val = str(entry[4] or "").strip() if len(entry) > 4 and entry[4] else ""
 
         status_code: int | None = None
-        if code_raw is not None and str(code_raw).isdigit():
-            status_code = int(str(code_raw))
+        if code_raw is not None:
+            code_str = str(code_raw).strip()
+            if code_str.isascii() and code_str.isdigit():
+                status_code = int(code_str)
         total_ms = (
             max(0.01, round(float(total_sec) * 1000.0, 2))
             if isinstance(total_sec, int | float)
             else None
         )
 
-        if (flag == 1 or status_code is not None) and total_ms is not None:
+        if total_ms is not None and (status_code is not None or flag == 1):
+            is_http_ok = (status_code < 400) if status_code is not None else (flag == 1)
             nodes.append(
                 MultiHttpNodeResult(
                     location=_format_node_location(country, city),
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     resolved_ip=ip_val,
-                    ok=True,
-                    status="ok",
+                    ok=is_http_ok,
+                    status="ok" if is_http_ok else "http_error",
                     status_code=status_code,
                     status_text=msg,
                     total_ms=total_ms,
+                    error_message="" if is_http_ok else (f"HTTP {status_code} {msg}".strip() if status_code else (msg or "HTTP 错误")),
                 )
             )
         else:
@@ -961,6 +931,7 @@ def parse_checkhost_http_results(
                     country=country,
                     city=city,
                     network=network,
+                    asn=asn,
                     resolved_ip=ip_val,
                     ok=False,
                     status="failed",
@@ -981,6 +952,7 @@ class MultiPingService:
         self._get_session = session_getter
         self._probes_cache: list[dict[str, Any]] | None = None
         self._probes_cache_expires: float = 0.0
+        self._probes_fail_until: float = 0.0
 
     async def _get_globalping_probes(
         self,
@@ -988,10 +960,12 @@ class MultiPingService:
         timeout_seconds: float,
         proxy: str,
     ) -> list[dict[str, Any]]:
-        """Fetch and cache Globalping online probes list (5 min TTL) for dynamic CN 3x3 selection."""
+        """Fetch and cache Globalping online probes list (15 min TTL, 30s failure backoff)."""
         now = time.monotonic()
         if self._probes_cache is not None and self._probes_cache_expires > now:
             return self._probes_cache
+        if self._probes_fail_until > now:
+            return []
 
         session = await self._get_session()
         proxy_arg = proxy.strip() or None
@@ -1009,13 +983,18 @@ class MultiPingService:
                 proxy=proxy_arg,
             ) as resp:
                 if resp.status != 200:
+                    _logger.warning("Globalping /v1/probes returned HTTP %s", resp.status)
+                    self._probes_fail_until = now + _PROBES_FAILURE_COOLDOWN_SECONDS
                     return []
                 data = await resp.json(content_type=None)
             if isinstance(data, list):
                 self._probes_cache = data
                 self._probes_cache_expires = now + _PROBES_CACHE_TTL_SECONDS
+                self._probes_fail_until = 0.0
                 return data
-        except Exception:
+        except Exception as exc:
+            _logger.warning("Failed to fetch Globalping /v1/probes: %s", exc)
+            self._probes_fail_until = now + _PROBES_FAILURE_COOLDOWN_SECONDS
             return []
         return []
 
@@ -1026,15 +1005,22 @@ class MultiPingService:
         node_count: int,
         timeout_seconds: float,
         proxy: str,
-    ) -> list[str]:
-        """Expand 'cn9' sentinel into live 3-region x 3-ISP non-IDC CN probes."""
+    ) -> tuple[list[str], CnMatrixReport | None, str]:
+        """Expand 'cn9' sentinel into a strict CnMatrix plan; returns (locs, plan, note)."""
         if not any(loc.strip().lower() == CN_MATRIX_TOKEN for loc in locations):
-            return list(locations)
+            return list(locations), None, ""
 
         probes = await self._get_globalping_probes(timeout_seconds=timeout_seconds, proxy=proxy)
-        matrix_locs = select_cn_matrix_locations(probes, max_slots=min(node_count, 9))
+        plan, matrix_locs = build_cn_matrix_plan(probes, max_slots=min(node_count, 9))
+        note = ""
         if not matrix_locs:
-            matrix_locs = list(DEFAULT_CN_FALLBACK_LOCATIONS)
+            matrix_locs = list(DEFAULT_CN_THREE_ISP)
+            plan = None
+            note = (
+                "在线探针列表获取失败，已自动切换全国三网保底节点"
+                if not probes
+                else "当前在线探针未匹配到三区三网，已自动切换全国三网保底节点"
+            )
 
         expanded: list[str] = []
         for loc in locations:
@@ -1044,7 +1030,7 @@ class MultiPingService:
                         expanded.append(mloc)
             elif loc not in expanded:
                 expanded.append(loc)
-        return expanded
+        return expanded, plan, note
 
     # ------------------------------------------------------------------
     # Shared Globalping & Check-Host runners
@@ -1057,11 +1043,12 @@ class MultiPingService:
         meas_opts: dict[str, Any],
         node_count: int,
         locations: list[str],
-        timeout_seconds: int,
+        timeout_seconds: float,
         proxy: str,
         token: str,
-    ) -> tuple[dict[str, Any], list[str], str]:
-        """Create and poll a Globalping measurement; returns (raw_data, used_locs, error_msg)."""
+        cn_only: bool = False,
+    ) -> tuple[dict[str, Any], list[str], CnMatrixReport | None, str, str]:
+        """Create and poll a Globalping measurement; returns (raw_data, used_locs, cn_plan, note, error_msg)."""
         session = await self._get_session()
         proxy_arg = proxy.strip() or None
         headers: dict[str, str] = {
@@ -1080,14 +1067,17 @@ class MultiPingService:
             headers["Authorization"] = auth_val
             poll_headers["Authorization"] = auth_val
 
-        def _make_payload(locs: list[str]) -> dict[str, Any]:
+        def _make_payload(locs: list[str], *, strict_one_per_slot: bool = False) -> dict[str, Any]:
             if locs:
                 selected = locs[:node_count]
-                base, rem = divmod(node_count, len(selected))
-                loc_objs = [
-                    {"magic": loc, "limit": base + (1 if idx < rem else 0)}
-                    for idx, loc in enumerate(selected)
-                ]
+                if strict_one_per_slot:
+                    loc_objs = [{"magic": loc, "limit": 1} for loc in selected]
+                else:
+                    base, rem = divmod(node_count, len(selected))
+                    loc_objs = [
+                        {"magic": loc, "limit": base + (1 if idx < rem else 0)}
+                        for idx, loc in enumerate(selected)
+                    ]
                 return {
                     "type": meas_type,
                     "target": target,
@@ -1104,34 +1094,34 @@ class MultiPingService:
 
         deadline = time.monotonic() + float(timeout_seconds)
         measurement_id = ""
-        used_locs = await self._expand_cn_matrix_locations(
+        used_locs, cn_plan, note = await self._expand_cn_matrix_locations(
             locations,
             node_count=node_count,
             timeout_seconds=min(6.0, float(timeout_seconds) / 3.0),
             proxy=proxy,
         )
-        all_cn_only = bool(used_locs) and all(_is_cn_location(loc) for loc in used_locs)
+        all_cn_only = cn_only or (bool(used_locs) and all(_is_cn_location(loc) for loc in used_locs))
 
-        payloads_to_try: list[tuple[list[str], dict[str, Any]]] = [
-            (used_locs, _make_payload(used_locs))
+        strict_first = cn_plan is not None or (cn_only and used_locs == list(DEFAULT_CN_THREE_ISP))
+        payloads_to_try: list[tuple[list[str], dict[str, Any], bool]] = [
+            (used_locs, _make_payload(used_locs, strict_one_per_slot=strict_first), cn_plan is not None)
         ]
         seen_candidates: set[tuple[str, ...]] = {tuple(used_locs)}
 
-        def _append_candidate(c_locs: list[str]) -> None:
+        def _append_candidate(c_locs: list[str], *, strict_one: bool = False) -> None:
             key = tuple(c_locs)
             if key not in seen_candidates:
                 seen_candidates.add(key)
-                payloads_to_try.append((c_locs, _make_payload(c_locs)))
+                payloads_to_try.append((c_locs, _make_payload(c_locs, strict_one_per_slot=strict_one), False))
 
         if used_locs:
             if all_cn_only:
-                # 1) If specific CN cities/tags fail 422, degrade to nationwide non-IDC 3-ISP
-                if any(_is_cn_specific_location(loc) for loc in used_locs):
-                    _append_candidate(list(DEFAULT_CN_THREE_ISP))
-                    _append_candidate(["CN+eyeball-network"])
-                    _append_candidate(["CN"])
+                if any(_is_cn_specific_location(loc) for loc in used_locs) or cn_plan is not None:
+                    _append_candidate(list(DEFAULT_CN_THREE_ISP), strict_one=True)
+                    if not cn_only:
+                        _append_candidate(["CN+eyeball-network"])
+                        _append_candidate(["CN"])
             else:
-                # Replace specific CN+... entries with generic CN before dropping CN
                 if any(_is_cn_specific_location(loc) for loc in used_locs):
                     degraded_cn: list[str] = []
                     for loc in used_locs:
@@ -1146,7 +1136,8 @@ class MultiPingService:
                 _append_candidate([])
 
         last_err = ""
-        for idx, (candidate_locs, payload) in enumerate(payloads_to_try):
+        active_plan: CnMatrixReport | None = None
+        for idx, (candidate_locs, payload, keeps_plan) in enumerate(payloads_to_try):
             remaining = deadline - time.monotonic()
             if remaining <= 1.0:
                 last_err = "请求 Globalping API 超时"
@@ -1164,6 +1155,14 @@ class MultiPingService:
                     if resp.status in {200, 202} and isinstance(body, dict) and body.get("id"):
                         measurement_id = str(body["id"])
                         used_locs = candidate_locs
+                        active_plan = cn_plan if keeps_plan else None
+                        if idx > 0:
+                            if candidate_locs == list(DEFAULT_CN_THREE_ISP):
+                                note = "部分指定国内探针暂不可用，已自动降级为国内三网基础探测（最多 3 节点）"
+                            elif all_cn_only:
+                                note = "部分指定国内探针暂不可用，已自动放宽为全国范围探测"
+                            else:
+                                note = "部分指定地区暂无在线探针，已自动放宽地区范围"
                         break
                     err_obj = body.get("error") if isinstance(body, dict) else None
                     err_msg = (
@@ -1176,7 +1175,7 @@ class MultiPingService:
                         last_err = err_msg or "指定地区暂无在线节点"
                         continue
                     if resp.status == 422 and all_cn_only:
-                        last_err = "当前 Globalping 国内暂无在线探针，请稍后重试。"
+                        last_err = "当前 Globalping 国内暂无符合三网条件的在线探针，请稍后重试。"
                         break
                     last_err = err_msg or f"Globalping 返回 HTTP {resp.status}"
                     break
@@ -1185,7 +1184,7 @@ class MultiPingService:
                 break
 
         if not measurement_id:
-            return {}, used_locs, last_err or "创建 Globalping 探测任务失败。"
+            return {}, used_locs, active_plan, note, last_err or "创建 Globalping 探测任务失败。"
 
         poll_url = f"{_GLOBALPING_BASE}/{measurement_id}"
         last_data: dict[str, Any] = {}
@@ -1212,7 +1211,7 @@ class MultiPingService:
             except Exception:
                 continue
 
-        return last_data, used_locs, ""
+        return last_data, used_locs, active_plan, note, ""
 
     async def _run_checkhost_measurement(
         self,
@@ -1304,11 +1303,12 @@ class MultiPingService:
         timeout_seconds: int = 20,
         proxy: str = "",
         globalping_token: str = "",
+        cn_only: bool = False,
     ) -> MultiPingResult:
-        """Execute distributed Ping or TCPing using Globalping API v1 and/or Check-Host.net."""
+        """Execute distributed Ping or TCPing with a shared overall timeout budget."""
         prov = (provider or "auto").strip().lower()
         chain: tuple[str, ...]
-        if prov == "globalping":
+        if cn_only or prov == "globalping":
             chain = ("globalping",)
         elif prov == "check-host":
             chain = ("check-host",)
@@ -1319,9 +1319,20 @@ class MultiPingService:
         safe_nodes = max(1, min(int(node_count), 20))
         safe_timeout = max(5, min(int(timeout_seconds), 45))
         req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
+        overall_deadline = time.monotonic() + float(safe_timeout)
 
         errors: list[str] = []
-        for name in chain:
+        for idx_p, name in enumerate(chain):
+            remaining_budget = overall_deadline - time.monotonic()
+            if remaining_budget < 1.5:
+                errors.append(f"{name}: 总超时预算已耗尽")
+                break
+            step_budget = (
+                remaining_budget * (0.65 if remaining_budget < 8.0 else 0.7)
+                if len(chain) > 1 and idx_p == 0
+                else remaining_budget
+            )
+
             if name == "globalping":
                 meas_opts: dict[str, Any] = {"packets": safe_packets}
                 if port is not None:
@@ -1332,15 +1343,16 @@ class MultiPingService:
                 elif ip_version == "v6":
                     meas_opts["ipVersion"] = 6
 
-                data, used_locs, err_msg = await self._run_globalping_measurement(
+                data, used_locs, cn_plan, note, err_msg = await self._run_globalping_measurement(
                     meas_type="ping",
                     target=target,
                     meas_opts=meas_opts,
                     node_count=safe_nodes,
                     locations=req_locs,
-                    timeout_seconds=safe_timeout,
+                    timeout_seconds=step_budget,
                     proxy=proxy,
                     token=globalping_token,
+                    cn_only=cn_only,
                 )
                 if err_msg:
                     res = MultiPingResult(
@@ -1351,6 +1363,8 @@ class MultiPingService:
                         port=port,
                         requested_locations=used_locs,
                         error_message=err_msg,
+                        note=note,
+                        group_by_carrier=cn_only,
                     )
                 else:
                     nodes = parse_globalping_response(data)
@@ -1363,8 +1377,14 @@ class MultiPingService:
                             port=port,
                             requested_locations=used_locs,
                             error_message="等待 Globalping 多节点结果超时，未获取到探测数据。",
+                            note=note,
+                            group_by_carrier=cn_only,
                         )
                     else:
+                        populated_matrix: CnMatrixReport | None = None
+                        if cn_plan is not None:
+                            populated_matrix = populate_cn_matrix(cn_plan, nodes)
+                            populated_matrix.note = note
                         any_ok, status = _aggregate_node_status(nodes)
                         res = MultiPingResult(
                             ok=any_ok,
@@ -1375,6 +1395,9 @@ class MultiPingService:
                             requested_locations=used_locs,
                             nodes=nodes,
                             unique_ips=_collect_unique_ips(nodes),
+                            note=note,
+                            group_by_carrier=cn_only,
+                            cn_matrix=populated_matrix,
                         )
             else:
                 endpoint = _CHECKHOST_TCP_URL if port is not None else _CHECKHOST_PING_URL
@@ -1383,9 +1406,20 @@ class MultiPingService:
                     endpoint=endpoint,
                     host_arg=host_arg,
                     node_count=safe_nodes,
-                    timeout_seconds=safe_timeout,
+                    timeout_seconds=max(1, int(step_budget)),
                     proxy=proxy,
                 )
+                ch_note = ""
+                if idx_p > 0:
+                    extra_caps: list[str] = []
+                    if req_locs:
+                        extra_caps.append("自定义地区")
+                    if ip_version != "auto":
+                        extra_caps.append(f"指定 {ip_version.upper()}")
+                    if extra_caps:
+                        ch_note = f"Globalping 不可用已自动回退 Check-Host（不支持{'与'.join(extra_caps)}约束）"
+                    else:
+                        ch_note = "Globalping 暂不可用，已自动回退 Check-Host 节点"
                 if err_msg:
                     res = MultiPingResult(
                         ok=False,
@@ -1395,6 +1429,7 @@ class MultiPingService:
                         port=port,
                         report_url=report_url,
                         error_message=err_msg,
+                        note=ch_note,
                     )
                 else:
                     nodes = parse_checkhost_results(nodes_meta, last_results)
@@ -1407,6 +1442,7 @@ class MultiPingService:
                             port=port,
                             report_url=report_url,
                             error_message="等待 Check-Host 多节点结果超时。",
+                            note=ch_note,
                         )
                     else:
                         any_ok, status = _aggregate_node_status(nodes)
@@ -1419,6 +1455,7 @@ class MultiPingService:
                             nodes=nodes,
                             unique_ips=_collect_unique_ips(nodes),
                             report_url=report_url,
+                            note=ch_note,
                         )
 
             if res.nodes or res.ok:
@@ -1434,6 +1471,7 @@ class MultiPingService:
             port=port,
             requested_locations=req_locs,
             error_message="；".join(errors) if errors else "公共多节点 Ping API 请求失败，请稍后重试。",
+            group_by_carrier=cn_only,
         )
 
     async def execute_mtr(
@@ -1448,6 +1486,7 @@ class MultiPingService:
         timeout_seconds: int = 25,
         proxy: str = "",
         globalping_token: str = "",
+        cn_only: bool = False,
     ) -> MultiMtrResult:
         """Execute distributed MTR via Globalping API v1."""
         safe_packets = max(1, min(int(packets), 5))
@@ -1466,15 +1505,16 @@ class MultiPingService:
         elif ip_version == "v6":
             meas_opts["ipVersion"] = 6
 
-        data, used_locs, err_msg = await self._run_globalping_measurement(
+        data, used_locs, _cn_plan, note, err_msg = await self._run_globalping_measurement(
             meas_type="mtr",
             target=target,
             meas_opts=meas_opts,
             node_count=safe_nodes,
             locations=req_locs,
-            timeout_seconds=safe_timeout,
+            timeout_seconds=float(safe_timeout),
             proxy=proxy,
             token=globalping_token,
+            cn_only=cn_only,
         )
         if err_msg:
             return MultiMtrResult(
@@ -1485,6 +1525,8 @@ class MultiPingService:
                 probes_per_hop=safe_packets,
                 requested_locations=used_locs,
                 error_message=err_msg,
+                note=note,
+                group_by_carrier=cn_only,
             )
 
         nodes = parse_globalping_mtr_response(data)
@@ -1497,6 +1539,8 @@ class MultiPingService:
                 probes_per_hop=safe_packets,
                 requested_locations=used_locs,
                 error_message="等待 Globalping 多节点 MTR 结果超时。",
+                note=note,
+                group_by_carrier=cn_only,
             )
 
         any_ok, status = _aggregate_node_status(nodes)
@@ -1509,6 +1553,8 @@ class MultiPingService:
             requested_locations=used_locs,
             nodes=nodes,
             unique_ips=_collect_unique_ips(nodes),
+            note=note,
+            group_by_carrier=cn_only,
         )
 
     async def execute_http(
@@ -1523,7 +1569,7 @@ class MultiPingService:
         proxy: str = "",
         globalping_token: str = "",
     ) -> MultiHttpResult:
-        """Execute distributed HTTP/HTTPS timing probe via Globalping and/or Check-Host."""
+        """Execute distributed HTTP/HTTPS timing probe with a shared overall timeout budget."""
         parsed = urlsplit(url_str)
         host = parsed.hostname or ""
         scheme = (parsed.scheme or "https").upper()
@@ -1545,9 +1591,20 @@ class MultiPingService:
         safe_nodes = max(1, min(int(node_count), 20))
         safe_timeout = max(5, min(int(timeout_seconds), 45))
         req_locs = [loc.strip() for loc in (locations or []) if loc and loc.strip()]
+        overall_deadline = time.monotonic() + float(safe_timeout)
 
         errors: list[str] = []
-        for name in chain:
+        for idx_p, name in enumerate(chain):
+            remaining_budget = overall_deadline - time.monotonic()
+            if remaining_budget < 1.5:
+                errors.append(f"{name}: 总超时预算已耗尽")
+                break
+            step_budget = (
+                remaining_budget * (0.65 if remaining_budget < 8.0 else 0.7)
+                if len(chain) > 1 and idx_p == 0
+                else remaining_budget
+            )
+
             if name == "globalping":
                 req_obj: dict[str, Any] = {
                     "method": "GET",
@@ -1566,13 +1623,13 @@ class MultiPingService:
                 elif ip_version == "v6":
                     meas_opts["ipVersion"] = 6
 
-                data, used_locs, err_msg = await self._run_globalping_measurement(
+                data, used_locs, _cn_plan, note, err_msg = await self._run_globalping_measurement(
                     meas_type="http",
                     target=host,
                     meas_opts=meas_opts,
                     node_count=safe_nodes,
                     locations=req_locs,
-                    timeout_seconds=safe_timeout,
+                    timeout_seconds=step_budget,
                     proxy=proxy,
                     token=globalping_token,
                 )
@@ -1585,6 +1642,7 @@ class MultiPingService:
                         provider="globalping",
                         requested_locations=used_locs,
                         error_message=err_msg,
+                        note=note,
                     )
                 else:
                     nodes = parse_globalping_http_response(data)
@@ -1597,6 +1655,7 @@ class MultiPingService:
                             provider="globalping",
                             requested_locations=used_locs,
                             error_message="等待 Globalping HTTP 探测结果超时。",
+                            note=note,
                         )
                     else:
                         any_ok, status = _aggregate_node_status(nodes)
@@ -1609,15 +1668,24 @@ class MultiPingService:
                             requested_locations=used_locs,
                             nodes=nodes,
                             unique_ips=_collect_unique_ips(nodes),
+                            note=note,
                         )
             else:
                 nodes_meta, last_results, report_url, err_msg = await self._run_checkhost_measurement(
                     endpoint=_CHECKHOST_HTTP_URL,
                     host_arg=url_str,
                     node_count=safe_nodes,
-                    timeout_seconds=safe_timeout,
+                    timeout_seconds=max(1, int(step_budget)),
                     proxy=proxy,
                 )
+                ch_note = ""
+                if idx_p > 0:
+                    notes_parts = ["Globalping 暂不可用，已自动回退 Check-Host（仅提供总耗时"]
+                    if req_locs:
+                        notes_parts.append("且不支持自定义地区")
+                    if ip_version != "auto":
+                        notes_parts.append("与指定 IPv4/IPv6")
+                    ch_note = "".join(notes_parts) + "）"
                 if err_msg:
                     res = MultiHttpResult(
                         ok=False,
@@ -1627,6 +1695,7 @@ class MultiPingService:
                         provider="check-host",
                         report_url=report_url,
                         error_message=err_msg,
+                        note=ch_note,
                     )
                 else:
                     nodes = parse_checkhost_http_results(nodes_meta, last_results)
@@ -1639,6 +1708,7 @@ class MultiPingService:
                             provider="check-host",
                             report_url=report_url,
                             error_message="等待 Check-Host HTTP 探测结果超时。",
+                            note=ch_note,
                         )
                     else:
                         any_ok, status = _aggregate_node_status(nodes)
@@ -1651,6 +1721,7 @@ class MultiPingService:
                             nodes=nodes,
                             unique_ips=_collect_unique_ips(nodes),
                             report_url=report_url,
+                            note=ch_note,
                         )
 
             if res.nodes or res.ok:

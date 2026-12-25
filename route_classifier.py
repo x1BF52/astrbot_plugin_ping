@@ -32,12 +32,25 @@ _ASN_ROUTES: dict[str, str] = {
     "AS4538": "教育网 CERNET",
     "AS7497": "科技网 CSTNET",
     "AS4847": "电信城域网",
+    "AS4811": "电信北京",
+    "AS4812": "电信上海",
+    "AS23650": "电信江苏",
+    "AS58466": "电信广东",
+    "AS134768": "电信陕西",
+    "AS136188": "电信浙江",
+    "AS4808": "联通北京",
     "AS17621": "联通上海",
+    "AS17622": "联通广州",
     "AS17623": "联通深圳",
     "AS17816": "联通广东",
+    "AS24445": "移动河南",
     "AS56040": "移动广东",
     "AS56041": "移动浙江",
+    "AS56042": "移动安徽",
+    "AS56044": "移动福建",
+    "AS56045": "移动四川",
     "AS56046": "移动江苏",
+    "AS56047": "移动湖南",
     "AS56048": "移动北京",
     "AS24400": "移动上海",
     "AS13335": "Cloudflare",
@@ -59,22 +72,26 @@ _ASN_ROUTES: dict[str, str] = {
     "AS16276": "OVH",
 }
 
-_ASN_NUM_RE = re.compile(r"AS(\d+)", re.IGNORECASE)
+_ASN_NUM_RE = re.compile(r"AS[\s\-]*([0-9]+)", re.IGNORECASE)
 
 
 def normalize_asn(raw_asn: str | int | None) -> str:
-    """Normalize an ASN value like '4809', 4809, or 'AS4809 Cloudflare' to 'AS4809'."""
-    if raw_asn is None:
+    """Normalize an ASN value like '4809', 4809, 'AS 4809', or 'AS4809 Cloudflare' to 'AS4809'."""
+    if raw_asn is None or isinstance(raw_asn, bool):
         return ""
     if isinstance(raw_asn, int):
         return f"AS{raw_asn}" if raw_asn > 0 else ""
     text = str(raw_asn).strip()
     if not text:
         return ""
-    if text.isdigit():
-        return f"AS{text}"
+    if text.isascii() and text.isdigit():
+        val = int(text)
+        return f"AS{val}" if val > 0 else ""
     m = _ASN_NUM_RE.search(text)
-    return f"AS{m.group(1)}" if m else ""
+    if not m:
+        return ""
+    val = int(m.group(1))
+    return f"AS{val}" if val > 0 else ""
 
 
 def classify_hop_route(ip_str: str, asn: str = "", isp: str = "") -> str:
@@ -126,9 +143,9 @@ def summarize_route_path(route_tags: list[str]) -> str:
 
     if "电信 CN2" in tag_set:
         if "电信 163" in tag_set:
-            summaries.append("电信 CN2 GT（含 163 节点）")
+            summaries.append("电信 CN2（含 163 节点）")
         else:
-            summaries.append("电信 CN2 GIA")
+            summaries.append("电信 CN2（未见 163）")
     elif "电信 CTGNet" in tag_set:
         summaries.append("电信 CTGNet")
     elif "电信 163" in tag_set:

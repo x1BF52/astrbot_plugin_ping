@@ -48,9 +48,19 @@ def strip_ip_zone(ip_str: str) -> str:
     return ip_str.split("%", 1)[0].strip()
 
 
+def _clean_chat_token(raw: str) -> str:
+    """Strip surrounding chat quotes/brackets and trailing CJK punctuation."""
+    cleaned = raw.strip().strip("\"'`<>（）【】").rstrip("，。！？；、")
+    if "：" in cleaned and "://" not in cleaned and not cleaned.startswith("["):
+        head, tail = cleaned.rsplit("：", 1)
+        if head and tail.isascii() and tail.isdigit():
+            cleaned = f"{head}:{tail}"
+    return cleaned
+
+
 def normalize_target(raw: str) -> str:
     """Extract and sanitize a hostname or IP address from user input (including URLs)."""
-    raw_stripped = raw.strip().strip("\"'`<>")
+    raw_stripped = _clean_chat_token(raw)
     if not raw_stripped:
         return ""
 
@@ -90,7 +100,7 @@ def extract_host_and_port(
     infer_scheme_port: bool = True,
 ) -> tuple[str, int | None, str | None]:
     """Extract (host, port, error) from host, host:port, [ipv6]:port, or URL input."""
-    raw_stripped = raw.strip().strip("\"'`<>")
+    raw_stripped = _clean_chat_token(raw)
     if not raw_stripped:
         return "", None, None
 
@@ -102,7 +112,7 @@ def extract_host_and_port(
             candidate = raw_stripped[1:end_idx].strip()
             tail = raw_stripped[end_idx + 1 :].split("/", 1)[0].strip()
             if tail:
-                if not tail.startswith(":") or not tail[1:].isdigit():
+                if not tail.startswith(":") or not (tail[1:].isascii() and tail[1:].isdigit()):
                     return "", None, f"无效的端口格式：{raw}"
                 port_val = int(tail[1:])
                 if not (1 <= port_val <= 65535):
@@ -205,11 +215,24 @@ def is_blocked_local_hostname(
     return None
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+
+
 def unwrap_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Parse an IP address and unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)."""
+    """Parse an IP address and unwrap IPv4-mapped, NAT64, 6to4, Teredo, and IPv4-compatible IPv6."""
     ip_obj = ipaddress.ip_address(strip_ip_zone(ip_str))
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped
+        if ip_obj.sixtofour is not None:
+            return ip_obj.sixtofour
+        if ip_obj.teredo is not None:
+            return ip_obj.teredo[1]
+        if ip_obj in _NAT64_WELL_KNOWN:
+            return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+        if ip_obj in _IPV4_COMPAT_NET and not ip_obj.is_unspecified and not ip_obj.is_loopback:
+            return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
     return ip_obj
 
 

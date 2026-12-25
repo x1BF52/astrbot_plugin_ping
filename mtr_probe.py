@@ -279,9 +279,10 @@ def _run_builtin_mtr_sync(
         hop_sent: dict[int, int] = {}
         hop_rtts: dict[int, list[float]] = {}
         reached_hop: int | None = None
+        stop_hop: int | None = None
 
         def _drain_ready_replies(pending: dict[int, tuple[int, float]]) -> None:
-            nonlocal reached_hop
+            nonlocal reached_hop, stop_hop
             while pending:
                 try:
                     raw_data, sender_addr = sock.recvfrom(4096)
@@ -307,9 +308,16 @@ def _run_builtin_mtr_sync(
                         sender_is_target = ipaddress.ip_address(sender_ip) == target_ip_obj
                     except ValueError:
                         pass
-                if kind in {"echo_reply", "dest_unreach"} or sender_is_target:
+                # Only an echo_reply or a reply from the target IP proves the target was reached.
+                # Intermediate router dest_unreach stops discovery without claiming target reached.
+                if kind == "echo_reply" or sender_is_target:
                     if reached_hop is None or ttl < reached_hop:
                         reached_hop = ttl
+                    if stop_hop is None or ttl < stop_hop:
+                        stop_hop = ttl
+                elif kind == "dest_unreach":
+                    if stop_hop is None or ttl < stop_hop:
+                        stop_hop = ttl
 
         def _send_and_collect(probes: list[tuple[int, int]]) -> None:
             pending: dict[int, tuple[int, float]] = {}
@@ -356,6 +364,7 @@ def _run_builtin_mtr_sync(
         last_responsive_ttl = 0
         consecutive_silent = 0
         discovered_limit = max_hops
+        early_stopped = False
 
         for start_ttl in range(1, max_hops + 1, batch_size):
             batch = [(ttl, 1) for ttl in range(start_ttl, min(start_ttl + batch_size, max_hops + 1))]
@@ -366,11 +375,12 @@ def _run_builtin_mtr_sync(
                     consecutive_silent = 0
                 else:
                     consecutive_silent += 1
-            if reached_hop is not None:
-                discovered_limit = reached_hop
+            if stop_hop is not None:
+                discovered_limit = stop_hop
                 break
             if consecutive_silent >= 5 and start_ttl >= 6:
                 discovered_limit = min(max_hops, max(last_responsive_ttl + 2, 5))
+                early_stopped = True
                 break
 
         # Phase 2: Pipeline all remaining rounds across discovered hops in one collect pass
@@ -404,6 +414,8 @@ def _run_builtin_mtr_sync(
             "status": status,
             "backend": "builtin",
             "reached_target": reached_hop is not None,
+            "early_stopped": early_stopped,
+            "probes_per_hop": count,
             "hops": hops,
             "error_message": "" if any_reply else "路由追踪全部跳点超时，未收到任何中间节点或目标响应。",
         }
@@ -583,6 +595,7 @@ def parse_tracert_output(
         "status": status,
         "backend": backend_name,
         "reached_target": reached,
+        "probes_per_hop": probes_per_hop,
         "hops": hops,
         "error_message": "" if any_reply else "路由追踪未收到任何跳点响应。",
     }
@@ -636,6 +649,8 @@ async def _run_system_mtr_binary(
             "backend": "mtr",
             "error_message": f"系统 mtr 执行超过 {int(overall_timeout)} 秒超时。",
         }
+    except FileNotFoundError:
+        return {"status": "tool_missing", "backend": "mtr", "error_message": "系统未安装 `mtr` 命令。"}
     except PermissionError:
         return {"status": "permission_denied", "backend": "mtr", "error_message": "无权限执行系统 mtr 命令。"}
     except OSError as exc:
@@ -721,6 +736,12 @@ async def _run_system_traceroute(
             "status": "timeout",
             "backend": backend_name,
             "error_message": f"{backend_name} 执行超过 {int(overall_timeout)} 秒超时。",
+        }
+    except FileNotFoundError:
+        return {
+            "status": "tool_missing",
+            "backend": backend_name,
+            "error_message": f"系统未找到 `{backend_name}` 命令。",
         }
     except PermissionError:
         return {

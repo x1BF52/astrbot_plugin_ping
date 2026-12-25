@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
-import re
+import secrets
 import time
 from typing import Any
+import weakref
 
 import aiohttp
-import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
@@ -20,9 +20,16 @@ try:
 except ImportError:  # pragma: no cover - fallback for legacy AstrBot versions
     GreedyStr = str  # type: ignore[misc, assignment]
 
+from .command_router import (
+    ALL_MODES,
+    DEFAULT_MODE_TRIGGERS,
+    DEFAULT_TRIGGERS,
+    HANDLER_TO_MODE,
+    MODE_CONFIG_KEYS,
+    TriggerRouter,
+)
 from .ping_service import (
     DEFAULT_CN_LOCATIONS,
-    DEFAULT_CN_THREE_ISP,
     DEFAULT_MULTI_DNS_PRESETS,
     DEFAULT_MULTIPING_LOCATIONS,
     MtrBackendMode,
@@ -45,64 +52,25 @@ from .ping_service import (
     resolve_dns_preset,
 )
 
-_DEFAULT_TRIGGERS = ("/ping",)
-_DEFAULT_MODE_TRIGGERS: dict[PingMode, tuple[str, ...]] = {
-    "ping": _DEFAULT_TRIGGERS,
-    "mtr": ("/mtr",),
-    "dns": ("/dns",),
-    "tcping": ("/tcping", "/tcpping"),
-    "multiping": ("/mping",),
-    "mtcping": ("/mtcping", "/mtcpping"),
-    "cnping": ("/cnping",),
-    "multimtr": ("/mmtr",),
-    "cnmtr": ("/cnmtr",),
-    "http": ("/http",),
-}
-_MODE_CONFIG_KEYS: dict[PingMode, str] = {
-    "ping": "trigger_commands",
-    "mtr": "mtr_commands",
-    "dns": "dns_commands",
-    "tcping": "tcping_commands",
-    "multiping": "multiping_commands",
-    "mtcping": "mtcping_commands",
-    "cnping": "cnping_commands",
-    "multimtr": "mmtr_commands",
-    "cnmtr": "cnmtr_commands",
-    "http": "http_commands",
-}
-_HANDLER_TO_MODE: dict[str, PingMode] = {
-    "ping_command": "ping",
-    "mtr_command": "mtr",
-    "dns_command": "dns",
-    "tcping_command": "tcping",
-    "multiping_command": "multiping",
-    "mtcping_command": "mtcping",
-    "cnping_command": "cnping",
-    "multimtr_command": "multimtr",
-    "cnmtr_command": "cnmtr",
-    "http_command": "http",
-}
+_DEFAULT_TRIGGERS = DEFAULT_TRIGGERS
+_DEFAULT_MODE_TRIGGERS = DEFAULT_MODE_TRIGGERS
+_MODE_CONFIG_KEYS = MODE_CONFIG_KEYS
+_HANDLER_TO_MODE = HANDLER_TO_MODE
 
-_MSG_ID_SUFFIX_RE = re.compile(r"\s*\[MSG_ID:[^\]]+\]\s*$")
 _MAX_CONCURRENT_LIGHT = 5
 _MAX_CONCURRENT_HEAVY = 2
 _COOLDOWN_CACHE_MAX = 512
-_ALL_MODES: tuple[PingMode, ...] = (
-    "ping",
-    "mtr",
-    "dns",
-    "tcping",
-    "multiping",
-    "mtcping",
-    "cnping",
-    "multimtr",
-    "cnmtr",
-    "http",
-)
+_SLOW_NOTICE_DELAY_SECONDS = 1.5
+_QUEUE_WAIT_TIMEOUT_SECONDS = 8.0
+_ALL_MODES = ALL_MODES
 _HEAVY_MODES = frozenset({"mtr", "multiping", "mtcping", "cnping", "multimtr", "cnmtr", "http"})
-_ACTIVE_PLUGIN: "PingPlugin | None" = None
+_ACTIVE_PLUGIN_REF: weakref.ReferenceType["PingPlugin"] | None = None
 
 _BaseCustomFilter = getattr(filter, "CustomFilter", object)
+
+
+def _get_active_plugin() -> "PingPlugin | None":
+    return _ACTIVE_PLUGIN_REF() if _ACTIVE_PLUGIN_REF is not None else None
 
 
 def _custom_filter_decorator(filter_cls):
@@ -167,9 +135,11 @@ class _DynamicWakeFilter(_BaseCustomFilter):
     """Match user-configured custom triggers without duplicating registered CommandFilter hits."""
 
     def filter(self, event: AstrMessageEvent, cfg: Any) -> bool:
-        plugin = _ACTIVE_PLUGIN
+        plugin = _get_active_plugin()
         if plugin is None:
             return False
+        # Hot-sync AstrBot CommandFilter descriptors whenever WebUI config changes
+        plugin._sync_command_filters()
         if plugin._matches_registered_command(event, cfg):
             return False
         matched = plugin._match_custom_trigger_with_mode(event, cfg)
@@ -186,30 +156,31 @@ class PingPlugin(Star):
     """AstrBot 网络诊断插件：本地 Ping、MTR 路由追踪、仅 DNS 多节点解析、TCPing 与公共 API 多节点 Ping。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
-        global _ACTIVE_PLUGIN
+        global _ACTIVE_PLUGIN_REF
         super().__init__(context)
         self.config: dict[str, Any] = config if config is not None else {}
         self._session: aiohttp.ClientSession | None = None
         self._service = PingService(self._get_session)
+        self._router = TriggerRouter(self)
         self._light_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_LIGHT)
         self._heavy_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAVY)
         self._user_cooldowns: OrderedDict[str, float] = OrderedDict()
-        self._last_synced_cmds: dict[str, tuple[str, ...]] | None = None
-        _ACTIVE_PLUGIN = self
+        self._active_users: set[str] = set()
+        _ACTIVE_PLUGIN_REF = weakref.ref(self)
         self._sync_command_filters()
 
     async def initialize(self) -> None:
         """Initialize shared aiohttp session and synchronize configured command triggers."""
-        global _ACTIVE_PLUGIN
-        _ACTIVE_PLUGIN = self
+        global _ACTIVE_PLUGIN_REF
+        _ACTIVE_PLUGIN_REF = weakref.ref(self)
         await self._get_session()
         self._sync_command_filters(force=True)
 
     async def terminate(self) -> None:
         """Release HTTP resources cleanly when the plugin unloads or reloads."""
-        global _ACTIVE_PLUGIN
-        if _ACTIVE_PLUGIN is self:
-            _ACTIVE_PLUGIN = None
+        global _ACTIVE_PLUGIN_REF
+        if _get_active_plugin() is self:
+            _ACTIVE_PLUGIN_REF = None
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -224,18 +195,10 @@ class PingPlugin(Star):
     # Configuration helpers
     # ------------------------------------------------------------------
     def _get_configured_triggers(self, mode: PingMode = "ping") -> list[str]:
-        cfg_key = _MODE_CONFIG_KEYS[mode]
-        if cfg_key in self.config:
-            triggers = parse_trigger_list(self.config.get(cfg_key))
-            if triggers or mode != "ping":
-                return triggers
-        return list(_DEFAULT_MODE_TRIGGERS[mode])
+        return self._router.get_configured_triggers(mode)
 
     def _get_primary_trigger(self, mode: PingMode = "ping") -> str:
-        triggers = self._get_configured_triggers(mode)
-        if triggers:
-            return triggers[0]
-        return "/ping" if mode == "ping" else ""
+        return self._router.get_primary_trigger(mode)
 
     @staticmethod
     def _clamp_int(raw: Any, default: int, *, min_val: int, max_val: int) -> int:
@@ -327,7 +290,7 @@ class PingPlugin(Star):
             block_local_ip=bool(self.config.get("block_local_ip", True)),
             show_ip_location=bool(self.config.get("show_ip_location", True)),
             show_ip_isp=bool(self.config.get("show_ip_isp", True)),
-            multiping_show_carrier=bool(self.config.get("multiping_show_carrier", False)),
+            multiping_show_carrier=bool(self.config.get("multiping_show_carrier", True)),
             multiping_show_asn=bool(self.config.get("multiping_show_asn", False)),
             city_name_zh=bool(self.config.get("city_name_zh", True)),
             ip_geo_provider=str(self.config.get("ip_geo_provider") or "auto").strip(),
@@ -346,11 +309,11 @@ class PingPlugin(Star):
             mtr_default_hops=mtr_default_hops,
             mtr_max_hops=mtr_max_hops,
             mtr_default_count=mtr_default_count,
-            mtr_show_latency=bool(adv.get("mtr_show_latency", False)),
+            mtr_show_latency=bool(adv.get("mtr_show_latency", True)),
             mtr_show_loss=bool(adv.get("mtr_show_loss", False)),
             mtr_show_hop_isp=bool(adv.get("mtr_show_hop_isp", False)),
             mtr_show_hop_asn=bool(adv.get("mtr_show_hop_asn", False)),
-            mtr_show_route_tag=bool(adv.get("mtr_show_route_tag", False)),
+            mtr_show_route_tag=bool(adv.get("mtr_show_route_tag", True)),
             hide_private_mtr_hops=bool(adv.get("hide_private_mtr_hops", True)),
             command_cooldown_seconds=self._clamp_int(
                 adv.get("command_cooldown_seconds", 3), 3, min_val=0, max_val=30
@@ -375,45 +338,14 @@ class PingPlugin(Star):
         return res
 
     # ------------------------------------------------------------------
-    # Dynamic command trigger synchronization & matching
+    # Dynamic command trigger synchronization & matching (delegated to TriggerRouter)
     # ------------------------------------------------------------------
     def _get_wake_prefixes(
         self,
         event: AstrMessageEvent | None = None,
         cfg: Any = None,
     ) -> list[str]:
-        try:
-            eff_cfg = cfg if isinstance(cfg, dict) else (
-                self.context.get_config(umo=event.unified_msg_origin)
-                if event is not None
-                else self.context.get_config()
-            )
-            prefixes = eff_cfg.get("wake_prefix", ["/"]) if isinstance(eff_cfg, dict) else ["/"]
-            if isinstance(prefixes, list) and prefixes:
-                return [str(p) for p in prefixes if isinstance(p, str)]
-        except Exception:
-            pass
-        return ["/"]
-
-    @staticmethod
-    def _has_explicit_symbol(trigger: str) -> bool:
-        if not trigger:
-            return False
-        first = trigger[0]
-        last = trigger[-1]
-        return (not first.isalnum() and first not in {"_"}) or last in {":", "："}
-
-    @classmethod
-    def _strip_leading_wake_prefix(cls, trigger: str, prefixes: list[str]) -> str | None:
-        candidates = sorted({p for p in prefixes if p}, key=len, reverse=True)
-        stripped = trigger.strip()
-        for prefix in candidates:
-            if stripped.startswith(prefix):
-                rest = stripped[len(prefix) :].strip()
-                return rest or None
-        if not cls._has_explicit_symbol(stripped):
-            return stripped
-        return None
+        return self._router.get_wake_prefixes(event, cfg)
 
     def _get_bare_commands(
         self,
@@ -421,46 +353,10 @@ class PingPlugin(Star):
         *,
         mode: PingMode = "ping",
     ) -> list[str]:
-        active_prefixes = prefixes if prefixes is not None else self._get_wake_prefixes()
-        bare_cmds: list[str] = []
-        for item in self._get_configured_triggers(mode):
-            bare = self._strip_leading_wake_prefix(item, active_prefixes)
-            if bare and not any(ch.isspace() for ch in bare) and bare not in bare_cmds:
-                bare_cmds.append(bare)
-        return bare_cmds
+        return self._router.get_bare_commands(prefixes, mode=mode)
 
     def _sync_command_filters(self, *, force: bool = False) -> None:
-        """Synchronize configured command triggers onto AstrBot's CommandFilter descriptors."""
-        cmd_map = {
-            handler_name: tuple(self._get_bare_commands(mode=mode))
-            for handler_name, mode in _HANDLER_TO_MODE.items()
-        }
-        if not force and cmd_map == self._last_synced_cmds:
-            return
-
-        try:
-            from astrbot.core.star.filter.command import CommandFilter
-            from astrbot.core.star.star_handler import star_handlers_registry
-        except Exception:
-            return
-
-        for handler in star_handlers_registry:
-            if getattr(handler, "handler_module_path", None) != self.__module__:
-                continue
-            handler_name = getattr(handler, "handler_name", "")
-            if handler_name not in cmd_map:
-                continue
-            bare_cmds = list(cmd_map[handler_name])
-            for flt in getattr(handler, "event_filters", []) or []:
-                if isinstance(flt, CommandFilter):
-                    if not bare_cmds:
-                        handler.enabled = False
-                    else:
-                        handler.enabled = True
-                        flt.command_name = bare_cmds[0]
-                        flt.alias = set(bare_cmds[1:])
-                        flt._cmpl_cmd_names = None
-        self._last_synced_cmds = cmd_map
+        self._router.sync_command_filters(force=force)
 
     def _is_registered_command_allowed(
         self,
@@ -468,70 +364,10 @@ class PingPlugin(Star):
         *,
         mode: PingMode = "ping",
     ) -> bool:
-        matched = self._match_custom_trigger_with_mode(event, only_mode=mode)
-        if matched is not None:
-            return True
-        msg_str = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
-        if not msg_str:
-            return False
-        prefixes = self._get_wake_prefixes(event)
-        return any(
-            self._match_trigger_prefix(msg_str, bare)
-            for bare in self._get_bare_commands(prefixes, mode=mode)
-        )
+        return self._router.is_registered_command_allowed(event, mode=mode)
 
     def _matches_registered_command(self, event: AstrMessageEvent, cfg: Any = None) -> bool:
-        if not getattr(event, "is_at_or_wake_command", False):
-            return False
-        try:
-            from astrbot.core.star.filter.command import CommandFilter
-            from astrbot.core.star.star_handler import star_handlers_registry
-        except Exception:
-            return False
-
-        msg_str = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
-        if not msg_str:
-            return False
-        for handler in star_handlers_registry:
-            if getattr(handler, "handler_module_path", None) != self.__module__:
-                continue
-            if not getattr(handler, "enabled", True):
-                continue
-            if getattr(handler, "handler_name", "") not in _HANDLER_TO_MODE:
-                continue
-            for flt in getattr(handler, "event_filters", []) or []:
-                if isinstance(flt, CommandFilter):
-                    if not flt.custom_filter_ok(event, cfg):
-                        continue
-                    for full_cmd in flt.get_complete_command_names():
-                        if msg_str == full_cmd or msg_str.startswith(f"{full_cmd} "):
-                            return True
-        return False
-
-    @staticmethod
-    def _match_trigger_prefix(text: str, trigger: str) -> bool:
-        if not text or not trigger or len(text) < len(trigger):
-            return False
-        if text[: len(trigger)].lower() != trigger.lower():
-            return False
-        rest = text[len(trigger) :]
-        if not rest:
-            return True
-        if trigger[-1] in {":", "："}:
-            return True
-        return rest[0].isspace()
-
-    @staticmethod
-    def _get_raw_plain_text(event: AstrMessageEvent) -> str:
-        plain_parts: list[str] = []
-        try:
-            for seg in event.get_messages():
-                if isinstance(seg, Comp.Plain) and getattr(seg, "text", None):
-                    plain_parts.append(seg.text)
-        except Exception:
-            pass
-        raw_msg = "".join(plain_parts) if plain_parts else (event.get_message_str() or "")
-        return _MSG_ID_SUFFIX_RE.sub("", raw_msg).lstrip()
+        return self._router.matches_registered_command(event, cfg)
 
     def _match_custom_trigger_with_mode(
         self,
@@ -540,96 +376,51 @@ class PingPlugin(Star):
         *,
         only_mode: PingMode | None = None,
     ) -> tuple[PingMode, str] | None:
-        modes: tuple[PingMode, ...] = (only_mode,) if only_mode is not None else _ALL_MODES
-        pairs: list[tuple[PingMode, str]] = []
-        for mode in modes:
-            for trig in self._get_configured_triggers(mode):
-                pairs.append((mode, trig))
-        if not pairs:
-            return None
-        pairs.sort(key=lambda pair: len(pair[1]), reverse=True)
-
-        raw_plain = self._get_raw_plain_text(event)
-        msg_str = (event.get_message_str() or "").strip()
-        consumed_prefix = (
-            event.get_extra("_consumed_wake_prefix", "")
-            if hasattr(event, "get_extra")
-            else ""
-        ) or ""
-        reconstructed = f"{consumed_prefix}{msg_str}" if consumed_prefix and msg_str else msg_str
-        is_wake_cmd = bool(getattr(event, "is_at_or_wake_command", False))
-        prefixes = self._get_wake_prefixes(event, cfg)
-
-        for mode, trig in pairs:
-            if self._has_explicit_symbol(trig):
-                if self._match_trigger_prefix(raw_plain, trig) or self._match_trigger_prefix(
-                    reconstructed, trig
-                ):
-                    return mode, trig
-            elif is_wake_cmd:
-                if self._match_trigger_prefix(msg_str, trig):
-                    return mode, trig
-                for prefix in sorted(prefixes, key=len, reverse=True):
-                    if prefix and raw_plain.startswith(prefix):
-                        tail = raw_plain[len(prefix) :].lstrip()
-                        if self._match_trigger_prefix(tail, trig):
-                            return mode, trig
-                        break
-        return None
+        return self._router.match_custom_trigger_with_mode(event, cfg, only_mode=only_mode)
 
     def _match_custom_trigger(
         self,
         event: AstrMessageEvent,
         cfg: Any = None,
     ) -> str | None:
-        matched = self._match_custom_trigger_with_mode(event, cfg)
+        matched = self._router.match_custom_trigger_with_mode(event, cfg)
         return matched[1] if matched is not None else None
 
     def _extract_custom_trigger_args(self, event: AstrMessageEvent, matched_trigger: str) -> str:
-        raw_plain = self._get_raw_plain_text(event)
-        if self._has_explicit_symbol(matched_trigger):
-            if self._match_trigger_prefix(raw_plain, matched_trigger):
-                return raw_plain[len(matched_trigger) :].strip()
-            msg_str = (event.get_message_str() or "").strip()
-            consumed_prefix = (
-                event.get_extra("_consumed_wake_prefix", "")
-                if hasattr(event, "get_extra")
-                else ""
-            ) or ""
-            reconstructed = (
-                f"{consumed_prefix}{msg_str}" if consumed_prefix and msg_str else msg_str
-            )
-            if self._match_trigger_prefix(reconstructed, matched_trigger):
-                return reconstructed[len(matched_trigger) :].strip()
-            return ""
+        return self._router.extract_trigger_args(event, matched_trigger)
 
-        msg_str = (event.get_message_str() or "").strip()
-        if self._match_trigger_prefix(msg_str, matched_trigger):
-            return msg_str[len(matched_trigger) :].strip()
-        for prefix in sorted(self._get_wake_prefixes(event), key=len, reverse=True):
-            if prefix and raw_plain.startswith(prefix):
-                tail = raw_plain[len(prefix) :].lstrip()
-                if self._match_trigger_prefix(tail, matched_trigger):
-                    return tail[len(matched_trigger) :].strip()
-                break
-        return ""
+    @staticmethod
+    def _claim_event(event: AstrMessageEvent) -> bool:
+        """Prevent duplicate replies if both CommandFilter and CustomFilter fire on the same event."""
+        if hasattr(event, "get_extra") and hasattr(event, "set_extra"):
+            if event.get_extra("_ping_plugin_handled"):
+                return False
+            event.set_extra("_ping_plugin_handled", True)
+        return True
 
-    def _check_user_cooldown(self, event: AstrMessageEvent, cooldown_seconds: int) -> float:
-        """Check and update per-user cooldown; return remaining seconds (> 0 if throttled)."""
-        if cooldown_seconds <= 0:
-            return 0.0
+    @staticmethod
+    def _get_user_key(event: AstrMessageEvent) -> str:
+        """Build a platform-namespaced sender key to avoid cross-platform ID collisions."""
         sender_id = ""
         try:
             sender_id = str(event.get_sender_id() or "").strip()
         except Exception:
             sender_id = ""
-        if not sender_id:
-            sender_id = str(getattr(event, "unified_msg_origin", "") or "").strip()
-        if not sender_id:
+        umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        platform = umo.split(":", 1)[0].strip() if ":" in umo else ""
+        if sender_id:
+            return f"{platform}:{sender_id}" if platform else sender_id
+        return umo
+
+    def _check_user_cooldown(self, event: AstrMessageEvent, cooldown_seconds: int) -> float:
+        """Check and update per-user cooldown; return remaining seconds (> 0 if throttled)."""
+        if cooldown_seconds <= 0:
+            return 0.0
+        user_key = self._get_user_key(event)
+        if not user_key:
             return 0.0
 
         now = time.monotonic()
-        # Purge expired entries opportunistically
         while self._user_cooldowns:
             oldest_key, oldest_exp = next(iter(self._user_cooldowns.items()))
             if oldest_exp <= now or len(self._user_cooldowns) > _COOLDOWN_CACHE_MAX:
@@ -637,17 +428,208 @@ class PingPlugin(Star):
             else:
                 break
 
-        expires_at = self._user_cooldowns.get(sender_id, 0.0)
+        expires_at = self._user_cooldowns.get(user_key, 0.0)
         if expires_at > now:
             return round(expires_at - now, 1)
 
-        self._user_cooldowns[sender_id] = now + float(cooldown_seconds)
-        self._user_cooldowns.move_to_end(sender_id)
+        self._user_cooldowns[user_key] = now + float(cooldown_seconds)
+        self._user_cooldowns.move_to_end(user_key)
         return 0.0
 
     # ------------------------------------------------------------------
     # Core execution handler
     # ------------------------------------------------------------------
+    async def _execute_request(self, req: Any, opts: _RuntimeOptions) -> str:
+        """Execute a parsed PingRequest and return the formatted report text."""
+        if req.mode == "tcping":
+            tcp_res = await self._service.execute_tcping(
+                req,
+                default_tcp_port=opts.default_tcp_port,
+                timeout_seconds=opts.timeout_seconds,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                show_ip_location=opts.show_ip_location,
+                ip_geo_provider=opts.ip_geo_provider,
+                ip_geo_timeout=opts.ip_geo_timeout,
+                geo_proxy=opts.geo_proxy,
+                city_name_zh=opts.city_name_zh,
+                default_dns_server=opts.default_dns_server,
+                dns_timeout=opts.dns_timeout,
+            )
+            return format_tcping_result(
+                tcp_res,
+                use_markdown=opts.use_markdown,
+                show_ip_location=opts.show_ip_location,
+                show_ip_isp=opts.show_ip_isp,
+                show_resolved_ip_list=opts.show_resolved_ip_list,
+                show_per_packet_rtt=opts.show_per_packet_rtt,
+            )
+
+        if req.mode == "dns":
+            dns_res = await self._service.execute_dns_lookup(
+                req,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                show_ip_location=opts.show_ip_location,
+                ip_geo_provider=opts.ip_geo_provider,
+                ip_geo_timeout=opts.ip_geo_timeout,
+                geo_proxy=opts.geo_proxy,
+                city_name_zh=opts.city_name_zh,
+                default_dns_servers=opts.dns_only_default_servers,
+                max_dns_servers=opts.max_dns_servers,
+                dns_timeout=opts.dns_timeout,
+            )
+            return format_dns_result(
+                dns_res,
+                use_markdown=opts.use_markdown,
+                show_ip_location=opts.show_ip_location,
+                show_ip_isp=opts.show_ip_isp,
+            )
+
+        if req.mode == "mtr":
+            mtr_res = await self._service.execute_mtr(
+                req,
+                timeout_seconds=min(opts.timeout_seconds, 2),
+                default_max_hops=opts.mtr_default_hops,
+                max_hops_limit=opts.mtr_max_hops,
+                hide_private_mtr_hops=opts.hide_private_mtr_hops,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                show_ip_location=opts.show_ip_location,
+                ip_geo_provider=opts.ip_geo_provider,
+                ip_geo_timeout=opts.ip_geo_timeout,
+                geo_proxy=opts.geo_proxy,
+                city_name_zh=opts.city_name_zh,
+                mtr_backend=opts.mtr_backend,
+                default_dns_server=opts.default_dns_server,
+                dns_timeout=opts.dns_timeout,
+            )
+            return format_mtr_result(
+                mtr_res,
+                use_markdown=opts.use_markdown,
+                show_ip_location=opts.show_ip_location,
+                show_latency=opts.mtr_show_latency or req.full_output,
+                show_loss=opts.mtr_show_loss or req.full_output,
+                show_hop_isp=opts.mtr_show_hop_isp or req.full_output,
+                show_hop_asn=opts.mtr_show_hop_asn or req.full_output,
+                show_route_tag=opts.mtr_show_route_tag or req.full_output,
+            )
+
+        if req.mode in {"multiping", "mtcping", "cnping"}:
+            is_cn_mode = req.mode == "cnping"
+            mp_res = await self._service.execute_multiping(
+                req,
+                multiping_provider=opts.multiping_provider,
+                default_nodes=0 if is_cn_mode else opts.multiping_default_nodes,
+                max_nodes=opts.multiping_max_nodes,
+                default_locations=(
+                    opts.cn_default_locations
+                    if is_cn_mode
+                    else opts.multiping_default_locations
+                ),
+                default_tcp_port=opts.default_tcp_port,
+                multiping_timeout=opts.multiping_timeout,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                geo_proxy=opts.geo_proxy,
+                globalping_token=opts.globalping_token,
+            )
+            return format_multiping_result(
+                mp_res,
+                use_markdown=opts.use_markdown,
+                city_name_zh=opts.city_name_zh,
+                show_carrier=True if (is_cn_mode or req.full_output) else opts.multiping_show_carrier,
+                show_asn=opts.multiping_show_asn or req.full_output,
+            )
+
+        if req.mode in {"multimtr", "cnmtr"}:
+            is_cn_mtr = req.mode == "cnmtr"
+            mmtr_res = await self._service.execute_multimtr(
+                req,
+                default_nodes=3 if is_cn_mtr else opts.multimtr_default_nodes,
+                max_nodes=min(6, opts.multiping_max_nodes),
+                default_locations=(
+                    opts.cn_default_locations
+                    if is_cn_mtr
+                    else opts.multiping_default_locations
+                ),
+                multiping_timeout=max(opts.multiping_timeout, 25),
+                hide_private_mtr_hops=opts.hide_private_mtr_hops,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                show_ip_location=opts.show_ip_location,
+                ip_geo_provider=opts.ip_geo_provider,
+                ip_geo_timeout=opts.ip_geo_timeout,
+                geo_proxy=opts.geo_proxy,
+                city_name_zh=opts.city_name_zh,
+                globalping_token=opts.globalping_token,
+            )
+            return format_multimtr_result(
+                mmtr_res,
+                use_markdown=opts.use_markdown,
+                city_name_zh=opts.city_name_zh,
+                show_carrier=True if (is_cn_mtr or req.full_output) else opts.multiping_show_carrier,
+                show_asn=opts.multiping_show_asn or req.full_output,
+                show_ip_location=opts.show_ip_location,
+                show_latency=opts.mtr_show_latency or req.full_output,
+                show_loss=opts.mtr_show_loss or req.full_output,
+                show_hop_isp=opts.mtr_show_hop_isp or req.full_output,
+                show_hop_asn=opts.mtr_show_hop_asn or req.full_output,
+                show_route_tag=opts.mtr_show_route_tag or req.full_output,
+            )
+
+        if req.mode == "http":
+            http_res = await self._service.execute_http_probe(
+                req,
+                multiping_provider=opts.multiping_provider,
+                default_nodes=opts.multiping_default_nodes,
+                max_nodes=opts.multiping_max_nodes,
+                default_locations=opts.multiping_default_locations,
+                multiping_timeout=opts.multiping_timeout,
+                block_local_ip=opts.block_local_ip,
+                extra_blocked_cidrs=opts.extra_blocked_cidrs,
+                allowed_targets=opts.allowed_targets,
+                geo_proxy=opts.geo_proxy,
+                globalping_token=opts.globalping_token,
+            )
+            return format_multihttp_result(
+                http_res,
+                use_markdown=opts.use_markdown,
+                city_name_zh=opts.city_name_zh,
+                show_carrier=opts.multiping_show_carrier or req.full_output,
+                show_asn=opts.multiping_show_asn or req.full_output,
+            )
+
+        result = await self._service.execute_ping(
+            req,
+            timeout_seconds=opts.timeout_seconds,
+            block_local_ip=opts.block_local_ip,
+            extra_blocked_cidrs=opts.extra_blocked_cidrs,
+            allowed_targets=opts.allowed_targets,
+            show_ip_location=opts.show_ip_location,
+            ip_geo_provider=opts.ip_geo_provider,
+            ip_geo_timeout=opts.ip_geo_timeout,
+            geo_proxy=opts.geo_proxy,
+            city_name_zh=opts.city_name_zh,
+            ping_backend=opts.ping_backend,
+            default_dns_server=opts.default_dns_server,
+            dns_timeout=opts.dns_timeout,
+        )
+        return format_ping_result(
+            result,
+            use_markdown=opts.use_markdown,
+            show_ip_location=opts.show_ip_location,
+            show_ip_isp=opts.show_ip_isp,
+            show_resolved_ip_list=opts.show_resolved_ip_list,
+            show_per_packet_rtt=opts.show_per_packet_rtt,
+            tcping_cmd=self._get_primary_trigger("tcping"),
+        )
+
     async def _handle_ping(
         self,
         event: AstrMessageEvent,
@@ -692,6 +674,7 @@ class PingPlugin(Star):
                 default_dns_label=opts.default_dns_label,
                 use_markdown=opts.use_markdown,
                 mode=req.mode,
+                detailed=req.help_detailed,
                 mtr_cmd=self._get_primary_trigger("mtr"),
                 dns_cmd=self._get_primary_trigger("dns"),
                 tcping_cmd=self._get_primary_trigger("tcping"),
@@ -708,6 +691,16 @@ class PingPlugin(Star):
             yield self._make_text_result(event, help_text, use_markdown=opts.use_markdown)
             return
 
+        user_key = self._get_user_key(event)
+        is_heavy = req.mode in _HEAVY_MODES
+        if is_heavy and user_key and user_key in self._active_users:
+            yield self._make_text_result(
+                event,
+                "你有一项多节点/路由探测仍在进行中，请等待当前结果返回后再试。",
+                use_markdown=opts.use_markdown,
+            )
+            return
+
         remaining_cd = self._check_user_cooldown(event, opts.command_cooldown_seconds)
         if remaining_cd > 0:
             yield self._make_text_result(
@@ -717,270 +710,135 @@ class PingPlugin(Star):
             )
             return
 
-        sem = self._heavy_semaphore if req.mode in _HEAVY_MODES else self._light_semaphore
+        if is_heavy and user_key:
+            self._active_users.add(user_key)
+
+        sem = self._heavy_semaphore if is_heavy else self._light_semaphore
+        acquired = False
+        task: asyncio.Task[str] | None = None
         try:
-            async with sem:
-                if req.mode == "tcping":
-                    tcp_res = await self._service.execute_tcping(
-                        req,
-                        default_tcp_port=opts.default_tcp_port,
-                        timeout_seconds=opts.timeout_seconds,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        show_ip_location=opts.show_ip_location,
-                        ip_geo_provider=opts.ip_geo_provider,
-                        ip_geo_timeout=opts.ip_geo_timeout,
-                        geo_proxy=opts.geo_proxy,
-                        city_name_zh=opts.city_name_zh,
-                        default_dns_server=opts.default_dns_server,
-                        dns_timeout=opts.dns_timeout,
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=_QUEUE_WAIT_TIMEOUT_SECONDS)
+                acquired = True
+            except (asyncio.TimeoutError, TimeoutError):
+                yield self._make_text_result(
+                    event,
+                    "当前正在执行的网络诊断任务较多，排队超时，请稍后再试。",
+                    use_markdown=opts.use_markdown,
+                )
+                return
+
+            task = asyncio.create_task(self._execute_request(req, opts))
+            if is_heavy and _SLOW_NOTICE_DELAY_SECONDS > 0:
+                done, _ = await asyncio.wait({task}, timeout=_SLOW_NOTICE_DELAY_SECONDS)
+                if not done:
+                    target_disp = f"{req.host}:{req.port}" if req.port is not None else req.host
+                    yield self._make_text_result(
+                        event,
+                        f"正在探测 {target_disp}，请稍候…",
+                        use_markdown=False,
                     )
-                    formatted = format_tcping_result(
-                        tcp_res,
-                        use_markdown=opts.use_markdown,
-                        show_ip_location=opts.show_ip_location,
-                        show_ip_isp=opts.show_ip_isp,
-                        show_resolved_ip_list=opts.show_resolved_ip_list,
-                        show_per_packet_rtt=opts.show_per_packet_rtt,
-                    )
-                elif req.mode == "dns":
-                    dns_res = await self._service.execute_dns_lookup(
-                        req,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        show_ip_location=opts.show_ip_location,
-                        ip_geo_provider=opts.ip_geo_provider,
-                        ip_geo_timeout=opts.ip_geo_timeout,
-                        geo_proxy=opts.geo_proxy,
-                        city_name_zh=opts.city_name_zh,
-                        default_dns_servers=opts.dns_only_default_servers,
-                        max_dns_servers=opts.max_dns_servers,
-                        dns_timeout=opts.dns_timeout,
-                    )
-                    formatted = format_dns_result(
-                        dns_res,
-                        use_markdown=opts.use_markdown,
-                        show_ip_location=opts.show_ip_location,
-                        show_ip_isp=opts.show_ip_isp,
-                    )
-                elif req.mode == "mtr":
-                    mtr_res = await self._service.execute_mtr(
-                        req,
-                        timeout_seconds=min(opts.timeout_seconds, 2),
-                        default_max_hops=opts.mtr_default_hops,
-                        max_hops_limit=opts.mtr_max_hops,
-                        hide_private_mtr_hops=opts.hide_private_mtr_hops,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        show_ip_location=opts.show_ip_location,
-                        ip_geo_provider=opts.ip_geo_provider,
-                        ip_geo_timeout=opts.ip_geo_timeout,
-                        geo_proxy=opts.geo_proxy,
-                        city_name_zh=opts.city_name_zh,
-                        mtr_backend=opts.mtr_backend,
-                        default_dns_server=opts.default_dns_server,
-                        dns_timeout=opts.dns_timeout,
-                    )
-                    formatted = format_mtr_result(
-                        mtr_res,
-                        use_markdown=opts.use_markdown,
-                        show_ip_location=opts.show_ip_location,
-                        show_latency=opts.mtr_show_latency,
-                        show_loss=opts.mtr_show_loss,
-                        show_hop_isp=opts.mtr_show_hop_isp,
-                        show_hop_asn=opts.mtr_show_hop_asn,
-                        show_route_tag=opts.mtr_show_route_tag,
-                    )
-                elif req.mode in {"multiping", "mtcping", "cnping"}:
-                    is_cn_mode = req.mode == "cnping"
-                    mp_res = await self._service.execute_multiping(
-                        req,
-                        multiping_provider=opts.multiping_provider,
-                        default_nodes=0 if is_cn_mode else opts.multiping_default_nodes,
-                        max_nodes=opts.multiping_max_nodes,
-                        default_locations=(
-                            opts.cn_default_locations
-                            if is_cn_mode
-                            else opts.multiping_default_locations
-                        ),
-                        default_tcp_port=opts.default_tcp_port,
-                        multiping_timeout=opts.multiping_timeout,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        geo_proxy=opts.geo_proxy,
-                        globalping_token=opts.globalping_token,
-                    )
-                    formatted = format_multiping_result(
-                        mp_res,
-                        use_markdown=opts.use_markdown,
-                        city_name_zh=opts.city_name_zh,
-                        show_carrier=opts.multiping_show_carrier,
-                        show_asn=opts.multiping_show_asn,
-                    )
-                elif req.mode in {"multimtr", "cnmtr"}:
-                    is_cn_mtr = req.mode == "cnmtr"
-                    mmtr_res = await self._service.execute_multimtr(
-                        req,
-                        default_nodes=0 if is_cn_mtr else opts.multimtr_default_nodes,
-                        max_nodes=min(6, opts.multiping_max_nodes),
-                        default_locations=(
-                            list(DEFAULT_CN_THREE_ISP)
-                            if is_cn_mtr
-                            else opts.multiping_default_locations
-                        ),
-                        multiping_timeout=max(opts.multiping_timeout, 25),
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        show_ip_location=opts.show_ip_location,
-                        ip_geo_provider=opts.ip_geo_provider,
-                        ip_geo_timeout=opts.ip_geo_timeout,
-                        geo_proxy=opts.geo_proxy,
-                        city_name_zh=opts.city_name_zh,
-                        globalping_token=opts.globalping_token,
-                    )
-                    formatted = format_multimtr_result(
-                        mmtr_res,
-                        use_markdown=opts.use_markdown,
-                        city_name_zh=opts.city_name_zh,
-                        show_carrier=opts.multiping_show_carrier,
-                        show_asn=opts.multiping_show_asn,
-                        show_ip_location=opts.show_ip_location,
-                        show_latency=opts.mtr_show_latency,
-                        show_loss=opts.mtr_show_loss,
-                        show_hop_isp=opts.mtr_show_hop_isp,
-                        show_hop_asn=opts.mtr_show_hop_asn,
-                        show_route_tag=opts.mtr_show_route_tag,
-                    )
-                elif req.mode == "http":
-                    http_res = await self._service.execute_http_probe(
-                        req,
-                        multiping_provider=opts.multiping_provider,
-                        default_nodes=opts.multiping_default_nodes,
-                        max_nodes=opts.multiping_max_nodes,
-                        default_locations=opts.multiping_default_locations,
-                        multiping_timeout=opts.multiping_timeout,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        geo_proxy=opts.geo_proxy,
-                        globalping_token=opts.globalping_token,
-                    )
-                    formatted = format_multihttp_result(
-                        http_res,
-                        use_markdown=opts.use_markdown,
-                        city_name_zh=opts.city_name_zh,
-                        show_carrier=opts.multiping_show_carrier,
-                        show_asn=opts.multiping_show_asn,
-                    )
-                else:
-                    result = await self._service.execute_ping(
-                        req,
-                        timeout_seconds=opts.timeout_seconds,
-                        block_local_ip=opts.block_local_ip,
-                        extra_blocked_cidrs=opts.extra_blocked_cidrs,
-                        allowed_targets=opts.allowed_targets,
-                        show_ip_location=opts.show_ip_location,
-                        ip_geo_provider=opts.ip_geo_provider,
-                        ip_geo_timeout=opts.ip_geo_timeout,
-                        geo_proxy=opts.geo_proxy,
-                        city_name_zh=opts.city_name_zh,
-                        ping_backend=opts.ping_backend,
-                        default_dns_server=opts.default_dns_server,
-                        dns_timeout=opts.dns_timeout,
-                    )
-                    formatted = format_ping_result(
-                        result,
-                        use_markdown=opts.use_markdown,
-                        show_ip_location=opts.show_ip_location,
-                        show_ip_isp=opts.show_ip_isp,
-                        show_resolved_ip_list=opts.show_resolved_ip_list,
-                        show_per_packet_rtt=opts.show_per_packet_rtt,
-                    )
+            formatted = await task
         except Exception as exc:
-            logger.error("执行网络诊断 (%s) 时发生未预期异常: %s", req.mode, exc)
+            err_id = secrets.token_hex(3)
+            logger.error(
+                "执行网络诊断 (%s) 时发生未预期异常 [%s]: %s",
+                req.mode,
+                err_id,
+                exc,
+                exc_info=True,
+            )
             yield self._make_text_result(
                 event,
-                f"执行异常：{exc}",
+                f"执行网络诊断时出现内部错误（编号：{err_id}），请稍后重试或联系管理员查看日志。",
                 use_markdown=opts.use_markdown,
             )
             return
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            if is_heavy and user_key:
+                self._active_users.discard(user_key)
+            if acquired:
+                sem.release()
 
         yield self._make_text_result(event, formatted, use_markdown=opts.use_markdown)
 
     async def _dispatch_command(
         self,
         event: AstrMessageEvent,
-        args: GreedyStr,
+        args: GreedyStr = "",
         *,
         mode: PingMode,
     ):
         self._sync_command_filters()
         if not self._is_registered_command_allowed(event, mode=mode):
             return
+        if not self._claim_event(event):
+            return
         async for res in self._handle_ping(event, str(args or ""), default_mode=mode):
             yield res
 
     @filter.command("ping")
-    async def ping_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def ping_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """网络诊断主指令，支持 ICMP Ping、mtr、dns、tcp 与 multi 多节点模式（默认 /ping）。"""
         async for res in self._dispatch_command(event, args, mode="ping"):
             yield res
 
     @filter.command("mtr")
-    async def mtr_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def mtr_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """MTR 路由追踪快捷指令（默认 /mtr，可在配置页修改或清空禁用）。"""
         async for res in self._dispatch_command(event, args, mode="mtr"):
             yield res
 
     @filter.command("dns")
-    async def dns_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def dns_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """仅 DNS 模式快捷指令，支持多次与多 DNS 服务器并发解析（默认 /dns）。"""
         async for res in self._dispatch_command(event, args, mode="dns"):
             yield res
 
     @filter.command("tcping", alias={"tcpping"})
-    async def tcping_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def tcping_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """TCPing 端口握手测速快捷指令（默认 /tcping、/tcpping）。"""
         async for res in self._dispatch_command(event, args, mode="tcping"):
             yield res
 
     @filter.command("mping")
-    async def multiping_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def multiping_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """公共 API 全球多节点 Ping / TCPing 快捷指令（默认 /mping）。"""
         async for res in self._dispatch_command(event, args, mode="multiping"):
             yield res
 
     @filter.command("mtcping", alias={"mtcpping"})
-    async def mtcping_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def mtcping_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """公共 API 全球多节点 TCPing 任意端口握手测速快捷指令（默认 /mtcping、/mtcpping）。"""
         async for res in self._dispatch_command(event, args, mode="mtcping"):
             yield res
 
     @filter.command("cnping")
-    async def cnping_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """国内华北/华东/华南 × 电信/联通/移动非 IDC 普通网 Ping 快捷指令（默认 /cnping）。"""
+    async def cnping_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        """国内三区（华北/华东/华南）× 电信/联通/移动分运营商 Ping 快捷指令（默认 /cnping）。"""
         async for res in self._dispatch_command(event, args, mode="cnping"):
             yield res
 
     @filter.command("mmtr")
-    async def multimtr_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def multimtr_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """Globalping 全球多节点远程 MTR 快捷指令（默认 /mmtr）。"""
         async for res in self._dispatch_command(event, args, mode="multimtr"):
             yield res
 
     @filter.command("cnmtr")
-    async def cnmtr_command(self, event: AstrMessageEvent, args: GreedyStr):
-        """国内电信/联通/移动三网非 IDC 普通网远程 MTR 快捷指令（默认 /cnmtr）。"""
+    async def cnmtr_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
+        """国内三区三网（电信/联通/移动）远程 MTR 快捷指令（默认 /cnmtr）。"""
         async for res in self._dispatch_command(event, args, mode="cnmtr"):
             yield res
 
     @filter.command("http")
-    async def http_command(self, event: AstrMessageEvent, args: GreedyStr):
+    async def http_command(self, event: AstrMessageEvent, args: GreedyStr = ""):
         """公共 API 全球多节点 HTTP/HTTPS 测速快捷指令（默认 /http）。"""
         async for res in self._dispatch_command(event, args, mode="http"):
             yield res
@@ -1000,6 +858,8 @@ class PingPlugin(Star):
         )
         mode: PingMode = mode_raw if mode_raw in _ALL_MODES else "ping"
         if not isinstance(matched, str) or not matched:
+            return
+        if not self._claim_event(event):
             return
         raw_args = self._extract_custom_trigger_args(event, matched)
         async for res in self._handle_ping(event, raw_args, default_mode=mode):

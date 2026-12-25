@@ -67,7 +67,15 @@ from .mtr_probe import (
     run_builtin_mtr,
     run_mtr_probe,
 )
+from .domestic_matrix import (
+    CnMatrixReport,
+    CnSlot,
+    build_cn_matrix_plan,
+    populate_cn_matrix,
+)
 from .multiping_service import (
+    _LOCATION_PRESETS,
+    _is_cn_location,
     CN_MATRIX_TOKEN,
     DEFAULT_CN_FALLBACK_LOCATIONS,
     DEFAULT_CN_LOCATIONS,
@@ -117,6 +125,8 @@ PingMode = Literal[
 __all__ = [
     "ALL_MULTI_DNS_PRESETS",
     "CN_MATRIX_TOKEN",
+    "CnMatrixReport",
+    "CnSlot",
     "DEFAULT_CN_FALLBACK_LOCATIONS",
     "DEFAULT_CN_LOCATIONS",
     "DEFAULT_CN_THREE_ISP",
@@ -152,6 +162,7 @@ __all__ = [
     "TcpPingResult",
     "_extract_ttl_from_ancdata",
     "_icmp_checksum",
+    "build_cn_matrix_plan",
     "build_dns_query",
     "build_icmp_echo_packet",
     "build_ping_command",
@@ -190,6 +201,7 @@ __all__ = [
     "parse_ping_output",
     "parse_tracert_output",
     "parse_trigger_list",
+    "populate_cn_matrix",
     "resolve_dns_preset",
     "run_builtin_mtr",
     "run_mtr_probe",
@@ -209,6 +221,16 @@ _RECORD_TYPE_FLAGS = frozenset({"-t", "--type"})
 _LOC_FLAGS = frozenset({"-l", "--loc", "--location", "--locations"})
 _NODES_FLAGS = frozenset({"-N", "--nodes", "--limit"})
 _PROVIDER_FLAGS = frozenset({"--provider", "--api-provider"})
+_FULL_OUTPUT_FLAGS = frozenset({"-F", "--full", "--detail", "--details", "--verbose"})
+_MAX_POSITIONAL_COUNT = 10
+
+
+def _is_natural_cjk_location(tok: str) -> bool:
+    """Return True if tok is an unambiguous non-ASCII Chinese location/carrier preset (e.g. '电信', '日本')."""
+    cleaned = tok.strip()
+    if not cleaned or cleaned.isascii():
+        return False
+    return cleaned.lower() in _LOCATION_PRESETS
 
 _MODE_FLAGS: dict[str, PingMode] = {
     "--mtr": "mtr",
@@ -236,6 +258,7 @@ _MODE_FLAGS: dict[str, PingMode] = {
     "--cnmtr": "cnmtr",
     "--http": "http",
     "--https": "http",
+    "--curl": "http",
 }
 
 _MODE_SUBCOMMANDS: dict[str, PingMode] = {
@@ -288,6 +311,8 @@ class PingRequest:
     api_provider: str = ""
     count_explicit: bool = False
     http_url: str = ""
+    full_output: bool = False
+    help_detailed: bool = False
 
 
 @dataclass
@@ -378,12 +403,17 @@ class MtrResult:
     max_hops: int = 20
     probes_per_hop: int = 4
     reached_target: bool = False
+    early_stopped: bool = False
     hops: list[MtrHop] = field(default_factory=list)
     route_summary: str = ""
     geo: IpGeoInfo | None = None
     geo_failed: bool = False
     error_message: str = ""
     block_reason: str = ""
+
+
+def _is_ascii_digits(raw_value: str) -> bool:
+    return bool(raw_value) and raw_value.isascii() and raw_value.isdigit()
 
 
 def _parse_int_range(
@@ -393,7 +423,7 @@ def _parse_int_range(
     min_val: int,
     max_val: int,
 ) -> tuple[int | None, str | None]:
-    if not raw_value.isdigit():
+    if not _is_ascii_digits(raw_value):
         return None, f"无效的{label}：{raw_value}，请输入 {min_val} ~ {max_val} 之间的整数。"
     val = int(raw_value)
     if val < min_val or val > max_val:
@@ -424,18 +454,23 @@ def _consume_flag_value(
     if inline_re is not None:
         m = inline_re.fullmatch(tok)
         if m:
-            return True, m.group(1), idx + 1, None
+            val = m.group(1)
+            if not val:
+                return True, "", idx, missing_msg.format(tok=tok)
+            return True, val, idx + 1, None
     return False, "", idx, None
 
 
-_INLINE_COUNT_RE = re.compile(r"(?:-c|-n|--count)=?(\d+)", re.IGNORECASE)
-_INLINE_DNS_RE = re.compile(r"(?:-d|-dns|--dns)=(.+)", re.IGNORECASE)
-_INLINE_PORT_RE = re.compile(r"(?:-p|--port)=?(\d+)", re.IGNORECASE)
-_INLINE_HOPS_RE = re.compile(r"(?:-H|--hops|--max-hops)=?(\d+)")
-_INLINE_TYPE_RE = re.compile(r"(?:-t|--type)=(.+)", re.IGNORECASE)
-_INLINE_LOC_RE = re.compile(r"(?:-l|--loc|--location|--locations)=(.+)", re.IGNORECASE)
-_INLINE_NODES_RE = re.compile(r"(?:-N|--nodes|--limit)=?(\d+)")
-_INLINE_PROV_RE = re.compile(r"(?:--provider|--api-provider)=(.+)", re.IGNORECASE)
+# Short flags are case-sensitive (-N is node count, -n is packet count; -T is tcping, -t is DNS type;
+# -P/-L are not valid aliases for -p/-l), while long flags (--count/--dns/--port/...) are case-insensitive.
+_INLINE_COUNT_RE = re.compile(r"(?:-c|-n|(?i:--count))=?([0-9]+)")
+_INLINE_DNS_RE = re.compile(r"(?:-d|(?i:-dns|--dns))=(.*)")
+_INLINE_PORT_RE = re.compile(r"(?:-p|(?i:--port))=?([0-9]+)")
+_INLINE_HOPS_RE = re.compile(r"(?:-H|(?i:--hops|--max-hops))=?([0-9]+)")
+_INLINE_TYPE_RE = re.compile(r"(?:-t|(?i:--type))=(.*)")
+_INLINE_LOC_RE = re.compile(r"(?:-l|(?i:--loc|--location|--locations))=(.*)")
+_INLINE_NODES_RE = re.compile(r"(?:-N|(?i:--nodes|--limit))=?([0-9]+)")
+_INLINE_PROV_RE = re.compile(r"(?i:--provider|--api-provider)=(.*)")
 
 
 def parse_ping_args(
@@ -455,7 +490,7 @@ def parse_ping_args(
     cmd = primary_cmd.strip() or "/ping"
     text = (raw_args or "").strip()
     if not text:
-        return PingRequest(count=safe_default, mode=default_mode, help_requested=True), None
+        return PingRequest(count=safe_default, mode=default_mode, help_requested=True, help_detailed=False), None
 
     try:
         tokens = shlex.split(text)
@@ -463,7 +498,7 @@ def parse_ping_args(
         tokens = text.split()
 
     if not tokens:
-        return PingRequest(count=safe_default, mode=default_mode, help_requested=True), None
+        return PingRequest(count=safe_default, mode=default_mode, help_requested=True, help_detailed=False), None
 
     mode: PingMode = default_mode
     mode_explicit = default_mode != "ping"
@@ -477,6 +512,7 @@ def parse_ping_args(
     locations: list[str] = []
     node_count: int | None = None
     api_provider = ""
+    full_output = False
     positionals: list[str] = []
 
     def _set_mode(new_mode: PingMode) -> str | None:
@@ -495,8 +531,9 @@ def parse_ping_args(
             mode_explicit = True
             mode_inferred = True
         elif mode_inferred and mode == "tcping" and new_mode == "multiping":
-            # Allow -p 443 -l CN,HK regardless of flag order
+            # Allow -p 443 -l CN,HK regardless of flag order; once promoted, lock as multiping
             mode = "multiping"
+            mode_inferred = False
 
     def _add_dns(val: str) -> str | None:
         if not allow_custom_dns:
@@ -513,7 +550,12 @@ def parse_ping_args(
         low = tok.lower()
 
         if tok == "-h" or low in {"--help", "help", "帮助", "?"}:
-            return PingRequest(count=safe_default, mode=mode, help_requested=True), None
+            return PingRequest(count=safe_default, mode=mode, help_requested=True, help_detailed=True), None
+
+        if tok == "-F" or low in _FULL_OUTPUT_FLAGS:
+            full_output = True
+            idx += 1
+            continue
 
         # Subcommand mode selection as the very first token under /ping
         if idx == 0 and not mode_explicit and low in _MODE_SUBCOMMANDS:
@@ -581,7 +623,7 @@ def parse_ping_args(
             idx = next_idx
             continue
 
-        if tok.startswith("@") and len(tok) > 1:
+        if tok.startswith(("@", "＠")) and len(tok) > 1:
             err = _add_dns(tok[1:])
             if err:
                 return None, err
@@ -718,11 +760,17 @@ def parse_ping_args(
         idx += 1
 
     # Validate mode-specific parameter compatibility
+    if mode in {"multiping", "mtcping", "cnping", "multimtr", "cnmtr", "http"} and dns_tokens:
+        return None, "参数冲突：多节点/远程探测由远端节点自行解析 DNS，不支持 -d / @DNS 参数。"
     if mode != "dns":
         if len(dns_tokens) > 1:
             return None, "参数冲突：请勿重复指定多个 DNS 服务器。"
         if dns_tokens and ("," in dns_tokens[0] or "，" in dns_tokens[0]):
             return None, "参数冲突：仅 DNS 模式支持同时指定多个 DNS（请使用 dns 子命令或 /dns）。"
+    if mode == "http" and count is not None:
+        return None, "参数冲突：HTTP 测速每节点仅请求一次，不支持 -c / -n 次数参数。"
+    if mode in {"multimtr", "cnmtr"} and api_provider and api_provider != "globalping":
+        return None, "参数冲突：多节点远程 MTR 仅支持 Globalping 接口，不支持其他 --provider。"
     if port is not None and mode not in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
         return None, f"参数冲突：端口参数 (-p) 仅适用于 TCPing / 多节点 Ping / 多节点 MTR 模式（当前模式：{mode}）。"
     if max_hops is not None and mode != "mtr":
@@ -754,27 +802,74 @@ def parse_ping_args(
         }
         return None, f"请提供目标域名或 IP 地址，例如：{example_map[mode]}"
 
+    # Natural chat shorthand: allow unambiguous Chinese location/carrier preset without -l
+    # (e.g. "/cnping 电信 cloudflare.com", "/mping 日本 cloudflare.com")
+    if mode in {"multiping", "mtcping", "cnping", "multimtr", "cnmtr", "http"} and len(positionals) == 2 and not locations:
+        p0, p1 = positionals
+        p0_loc = _is_natural_cjk_location(p0)
+        p1_loc = _is_natural_cjk_location(p1)
+        if p0_loc and not p1_loc:
+            locations.extend(parse_location_list(p0))
+            positionals = [p1]
+        elif p1_loc and not p0_loc:
+            locations.extend(parse_location_list(p1))
+            positionals = [p0]
+        elif p0_loc and p1_loc:
+            return (
+                None,
+                f"未提供目标域名或 IP；若需指定多个地区请用逗号连接，例如：{cmd} -l {p0},{p1} example.com",
+            )
+
+    # Natural chat shorthand for DNS record types (e.g. "/dns baidu.com AAAA" or "/dns MX qq.com")
+    if mode == "dns" and len(positionals) == 2 and not dns_record_type:
+        p0, p1 = positionals
+        if p1.upper() in DNS_RECORD_TYPES and p0.upper() not in DNS_RECORD_TYPES:
+            dns_record_type = p1.upper()
+            positionals = [p0]
+        elif p0.upper() in DNS_RECORD_TYPES and p1.upper() not in DNS_RECORD_TYPES:
+            dns_record_type = p0.upper()
+            positionals = [p1]
+
     raw_target = ""
     if mode in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
+        infer_scheme = mode in {"tcping", "mtcping"}
         if len(positionals) == 1:
             raw_target = positionals[0]
         elif len(positionals) == 2:
             first, second = positionals[0], positionals[1]
-            _, first_port, _ = extract_host_and_port(first)
-            if port is None and first_port is None and second.isdigit():
-                parsed_port, err = _parse_int_range(
-                    second, label="TCP 端口", min_val=1, max_val=65535
-                )
-                if err:
-                    return None, err
-                port = parsed_port
-                raw_target = first
-            elif count is None and second.isdigit() and len(second) <= 4:
-                parsed_count, err = _parse_count_value(second, max_count=max_count)
-                if err:
-                    return None, err
-                count = parsed_count
-                raw_target = first
+            # Only treat an EXPLICIT port on `first` (e.g. host:443 / https://host:8443) as already specified;
+            # an inferred scheme default (https://example.com -> 443) must allow `second` to specify/override the port.
+            _, first_port, _ = extract_host_and_port(first, infer_scheme_port=False)
+            if _is_ascii_digits(second):
+                second_val = int(second)
+                if port is None and first_port is None:
+                    # Stable protocol boundary: explicit TCPing modes always take port;
+                    # ICMP/multi/MTR modes treat 1..10 (fixed constant, independent of max_count) as count
+                    # and >10 (e.g. 22, 80, 443) as TCP port.
+                    if infer_scheme or count is not None or second_val > _MAX_POSITIONAL_COUNT:
+                        parsed_port, err = _parse_int_range(
+                            second, label="TCP 端口", min_val=1, max_val=65535
+                        )
+                        if err:
+                            return None, err
+                        port = parsed_port
+                    else:
+                        parsed_count, err = _parse_count_value(second, max_count=max_count)
+                        if err:
+                            return None, err
+                        count = parsed_count
+                    raw_target = first
+                elif count is None and len(second) <= 4 and second_val <= max_count:
+                    parsed_count, err = _parse_count_value(second, max_count=max_count)
+                    if err:
+                        return None, err
+                    count = parsed_count
+                    raw_target = first
+                elif port is not None or first_port is not None:
+                    existing_p = port if port is not None else first_port
+                    return None, f"参数冲突：已指定端口 {existing_p}，无法再将 `{second}` 解析为端口或次数（次数范围 1 ~ {max_count}）。"
+                else:
+                    return None, f"参数过多或无法识别：{' '.join(positionals)}。用法示例：{cmd} example.com 443"
             else:
                 return None, f"参数过多或无法识别：{' '.join(positionals)}。用法示例：{cmd} example.com 443"
         elif len(positionals) == 3 and port is None and count is None:
@@ -795,13 +890,13 @@ def parse_ping_args(
             raw_target = positionals[0]
         elif len(positionals) == 2 and count is None:
             first, second = positionals[0], positionals[1]
-            if second.isdigit() and len(second) <= 4:
+            if _is_ascii_digits(second) and len(second) <= 4:
                 parsed_count, err = _parse_count_value(second, max_count=max_count)
                 if err:
                     return None, err
                 count = parsed_count
                 raw_target = first
-            elif first.isdigit() and len(first) <= 4:
+            elif _is_ascii_digits(first) and len(first) <= 4:
                 parsed_count, err = _parse_count_value(first, max_count=max_count)
                 if err:
                     return None, err
@@ -814,20 +909,25 @@ def parse_ping_args(
 
     http_url = ""
     if mode in {"tcping", "multiping", "mtcping", "cnping", "multimtr", "cnmtr"}:
-        # Only infer default HTTP/HTTPS ports from scheme for explicit TCPing modes;
-        # pasting https://example.com into /mping or /cnping should still run ICMP ping unless :port is explicit.
-        host, embedded_port, port_err = extract_host_and_port(
+        # Separate explicit :port from inferred http/https scheme defaults:
+        # explicit :port conflicts with a different -p/positional port, whereas scheme defaults
+        # (e.g. https://example.com) only apply when no explicit port was given.
+        host, explicit_port, port_err = extract_host_and_port(
             raw_target,
-            infer_scheme_port=mode in {"tcping", "mtcping"},
+            infer_scheme_port=False,
         )
         if port_err:
             return None, port_err
         if not host:
             return None, f"无效的目标地址：{raw_target}"
-        if embedded_port is not None:
-            if port is not None and port != embedded_port:
-                return None, f"参数冲突：目标地址中指定了端口 {embedded_port}，但 -p 指定了端口 {port}。"
-            port = embedded_port
+        if explicit_port is not None:
+            if port is not None and port != explicit_port:
+                return None, f"参数冲突：目标地址中指定了端口 {explicit_port}，但 -p 指定了端口 {port}。"
+            port = explicit_port
+        elif port is None and mode in {"tcping", "mtcping"}:
+            _, inferred_port, _ = extract_host_and_port(raw_target, infer_scheme_port=True)
+            if inferred_port is not None:
+                port = inferred_port
     elif mode == "http":
         cleaned_url = raw_target.strip().strip("\"'`<>")
         if "://" not in cleaned_url:
@@ -882,6 +982,7 @@ def parse_ping_args(
             api_provider=api_provider,
             count_explicit=count_explicit,
             http_url=http_url,
+            full_output=full_output,
         ),
         None,
     )
@@ -930,7 +1031,7 @@ class PingService:
         raw_dns = request.dns_override if is_user_dns else default_dns_server
         dns_spec, dns_err = parse_dns_spec(raw_dns)
         if dns_err or dns_spec is None:
-            return "", [], "", False, "error", "", dns_err or "无效的 DNS 服务器配置。"
+            return "", [], str(raw_dns or "").strip(), False, "error", "", dns_err or "无效的 DNS 服务器配置。"
 
         if is_user_dns and dns_spec.is_custom:
             dns_block = await self._dns.validate_user_dns_spec(
@@ -938,6 +1039,7 @@ class PingService:
                 block_local_ip=block_local_ip,
                 extra_blocked_cidrs=extra_blocked_cidrs,
                 allowed_targets=allowed_targets,
+                timeout_seconds=dns_timeout,
             )
             if dns_block:
                 return "", [], dns_spec.label, False, "blocked", dns_block, dns_block
@@ -1016,7 +1118,7 @@ class PingService:
             geo_task.cancel()
             try:
                 await geo_task
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 pass
             return None, False
         return await geo_task
@@ -1233,28 +1335,50 @@ class PingService:
         host = request.host
         extra_cidrs = extra_blocked_cidrs or []
         whitelist = allowed_targets or []
+        rec_type = request.dns_record_type.strip().upper()
+        query_host = host
 
         if _is_literal_ip(host):
-            return DnsLookupResult(
-                ok=False,
-                status="error",
-                target=host,
-                error_message=f"目标 {host} 已是 IP 地址，仅 DNS 模式需要提供域名。",
+            if not rec_type:
+                rec_type = "PTR"
+            if rec_type == "PTR":
+                ip_block = classify_blocked_ip(
+                    host,
+                    block_local_ip=block_local_ip,
+                    extra_blocked_cidrs=extra_cidrs,
+                    allowed_targets=whitelist,
+                    original_host=host,
+                )
+                if ip_block:
+                    return DnsLookupResult(
+                        ok=False,
+                        status="blocked",
+                        target=host,
+                        block_reason=ip_block,
+                        error_message=f"目标 IP 属于禁止查询的本地/受限地址（{ip_block}）",
+                    )
+                query_host = ipaddress.ip_address(strip_ip_zone(host)).reverse_pointer
+            else:
+                return DnsLookupResult(
+                    ok=False,
+                    status="error",
+                    target=host,
+                    error_message=f"目标 {host} 已是 IP 地址，无法查询 {rec_type} 记录（仅支持反查 PTR）。",
+                )
+        else:
+            host_block = is_blocked_local_hostname(
+                host,
+                block_local_ip=block_local_ip,
+                allowed_targets=whitelist,
             )
-
-        host_block = is_blocked_local_hostname(
-            host,
-            block_local_ip=block_local_ip,
-            allowed_targets=whitelist,
-        )
-        if host_block:
-            return DnsLookupResult(
-                ok=False,
-                status="blocked",
-                target=host,
-                block_reason=host_block,
-                error_message=f"目标属于禁止解析的本地主机名（{host_block}）",
-            )
+            if host_block:
+                return DnsLookupResult(
+                    ok=False,
+                    status="blocked",
+                    target=host,
+                    block_reason=host_block,
+                    error_message=f"目标属于禁止解析的本地主机名（{host_block}）",
+                )
 
         is_user_dns = bool(request.dns_servers)
         raw_servers = list(request.dns_servers) if is_user_dns else list(default_dns_servers or DEFAULT_MULTI_DNS_PRESETS)
@@ -1266,6 +1390,11 @@ class PingService:
                 target=host,
                 error_message=parse_err or "未找到有效的 DNS 服务器配置。",
             )
+        # System getaddrinfo only supports A/AAAA; skip default 'system' for MX/TXT/CNAME/NS/PTR
+        if not is_user_dns and rec_type not in {"", "A", "AAAA"}:
+            custom_only = [s for s in specs if s.is_custom]
+            if custom_only:
+                specs = custom_only
 
         if is_user_dns:
             for spec in specs:
@@ -1275,6 +1404,7 @@ class PingService:
                         block_local_ip=block_local_ip,
                         extra_blocked_cidrs=extra_cidrs,
                         allowed_targets=whitelist,
+                        timeout_seconds=dns_timeout,
                     )
                     if dns_block:
                         return DnsLookupResult(
@@ -1285,7 +1415,6 @@ class PingService:
                             error_message=dns_block,
                         )
 
-        rec_type = request.dns_record_type.strip().upper()
         if rec_type:
             query_type_label = rec_type
         elif request.ip_version == "v4":
@@ -1296,7 +1425,7 @@ class PingService:
             query_type_label = "A + AAAA"
 
         server_results = await self._dns.query_multi_servers(
-            host,
+            query_host,
             dns_specs=specs,
             ip_version=request.ip_version,
             record_type=rec_type,
@@ -1380,6 +1509,7 @@ class PingService:
         extra_blocked_cidrs: list[str] | None = None,
         allowed_targets: list[str] | None = None,
         show_ip_location: bool = True,
+        need_hop_geo: bool = False,
         ip_geo_provider: str = "auto",
         ip_geo_timeout: int = 4,
         geo_proxy: str = "",
@@ -1456,6 +1586,7 @@ class PingService:
 
         if safe_hops and status in {"ok", "partial"}:
             hop_geo_map: dict[str, IpGeoInfo] = {}
+            # Strict privacy/config contract: when show_ip_location=False, make ZERO external IP geo requests.
             if show_ip_location:
                 if geo_info is not None and selected_ip:
                     hop_geo_map[selected_ip] = geo_info
@@ -1493,6 +1624,7 @@ class PingService:
                     )
 
         route_summary = summarize_route_path([h.route_tag for h in safe_hops])
+        actual_probes = int(mtr_data.get("probes_per_hop") or request.count)
 
         return MtrResult(
             ok=status in {"ok", "partial"},
@@ -1503,8 +1635,9 @@ class PingService:
             dns_server=dns_label,
             backend=str(mtr_data.get("backend") or ""),
             max_hops=hops_limit,
-            probes_per_hop=request.count,
+            probes_per_hop=actual_probes,
             reached_target=bool(mtr_data.get("reached_target", False)),
+            early_stopped=bool(mtr_data.get("early_stopped", False)),
             hops=safe_hops,
             route_summary=route_summary,
             geo=geo_info,
@@ -1625,15 +1758,43 @@ class PingService:
                 error_message=err_msg,
             )
 
-        if request.api_provider in {"auto", "globalping", "check-host"}:
-            provider: MultiPingProviderMode = request.api_provider  # type: ignore[assignment]
-        elif request.mode == "cnping":
-            # Check-Host has no mainland China probes; default CN mode to Globalping unless overridden
-            provider = "globalping"
+        is_cn_mode = request.mode == "cnping"
+        if is_cn_mode:
+            if request.api_provider == "check-host":
+                return MultiPingResult(
+                    ok=False,
+                    status="error",
+                    target=host,
+                    provider="check-host",
+                    port=effective_port,
+                    group_by_carrier=True,
+                    error_message="国内三网探测（/cnping）需要中国大陆分运营商探针，Check-Host 不包含中国大陆节点，请使用 Globalping。",
+                )
+            if request.locations:
+                foreign_locs = [loc for loc in request.locations if not _is_cn_location(loc)]
+                if foreign_locs:
+                    return MultiPingResult(
+                        ok=False,
+                        status="error",
+                        target=host,
+                        provider="globalping",
+                        port=effective_port,
+                        group_by_carrier=True,
+                        error_message=(
+                            f"/cnping 仅用于国内三网探测，不支持非国内地区：{', '.join(foreign_locs)}。"
+                            "如需测全球节点请使用 /mping。"
+                        ),
+                    )
+            # Check-Host has no mainland China probes; domestic mode always uses Globalping
+            provider: MultiPingProviderMode = "globalping"
+        elif request.api_provider in {"auto", "globalping", "check-host"}:
+            provider = request.api_provider  # type: ignore[assignment]
         else:
             provider = multiping_provider
 
         locs = list(request.locations) if request.locations else list(default_locations or [])
+        if is_cn_mode:
+            locs = [loc for loc in locs if _is_cn_location(loc)] or list(DEFAULT_CN_LOCATIONS)
         node_limit = self._resolve_multi_node_count(
             request,
             default_nodes=default_nodes,
@@ -1642,7 +1803,7 @@ class PingService:
             fallback_nodes=6,
         )
 
-        return await self._multiping.execute(
+        res = await self._multiping.execute(
             host,
             provider=provider,
             ip_version=request.ip_version,
@@ -1653,7 +1814,11 @@ class PingService:
             timeout_seconds=multiping_timeout,
             proxy=geo_proxy,
             globalping_token=globalping_token,
+            cn_only=is_cn_mode,
         )
+        if is_cn_mode:
+            res.group_by_carrier = True
+        return res
 
     async def execute_multimtr(
         self,
@@ -1663,10 +1828,12 @@ class PingService:
         max_nodes: int = 6,
         default_locations: list[str] | tuple[str, ...] = DEFAULT_MULTIPING_LOCATIONS,
         multiping_timeout: int = 25,
+        hide_private_mtr_hops: bool = True,
         block_local_ip: bool = True,
         extra_blocked_cidrs: list[str] | None = None,
         allowed_targets: list[str] | None = None,
         show_ip_location: bool = True,
+        need_hop_geo: bool = False,
         ip_geo_provider: str = "auto",
         ip_geo_timeout: int = 4,
         geo_proxy: str = "",
@@ -1675,6 +1842,7 @@ class PingService:
     ) -> MultiMtrResult:
         """Run distributed MTR from remote Globalping probes, enriching hop geo & route tags."""
         host = request.host
+        is_cn_mtr = request.mode == "cnmtr"
         status_err, block_reason, err_msg = self._guard_remote_target(
             request,
             block_local_ip=block_local_ip,
@@ -1689,9 +1857,27 @@ class PingService:
                 port=request.port,
                 block_reason=block_reason,
                 error_message=err_msg,
+                group_by_carrier=is_cn_mtr,
             )
 
+        if is_cn_mtr and request.locations:
+            foreign_locs = [loc for loc in request.locations if not _is_cn_location(loc)]
+            if foreign_locs:
+                return MultiMtrResult(
+                    ok=False,
+                    status="error",
+                    target=host,
+                    port=request.port,
+                    group_by_carrier=True,
+                    error_message=(
+                        f"/cnmtr 仅用于国内三网远程 MTR，不支持非国内地区：{', '.join(foreign_locs)}。"
+                        "如需测全球路由请使用 /mmtr。"
+                    ),
+                )
+
         locs = list(request.locations) if request.locations else list(default_locations or [])
+        if is_cn_mtr:
+            locs = [loc for loc in locs if _is_cn_location(loc)] or list(DEFAULT_CN_LOCATIONS)
         node_limit = self._resolve_multi_node_count(
             request,
             default_nodes=default_nodes,
@@ -1710,14 +1896,28 @@ class PingService:
             timeout_seconds=multiping_timeout,
             proxy=geo_proxy,
             globalping_token=globalping_token,
+            cn_only=is_cn_mtr,
         )
+        if is_cn_mtr:
+            res.group_by_carrier = True
 
+        if res.nodes and block_local_ip and hide_private_mtr_hops:
+            for node in res.nodes:
+                if node.hops:
+                    node.hops = mask_private_hops(
+                        node.hops,
+                        target_ip=node.resolved_ip,
+                        hide_private_hops=True,
+                    )
+
+        # Strict privacy/config contract: when show_ip_location=False, ZERO external IP geo calls.
+        # Globalping already returns per-hop ASN so prefix + ASN route tags still work offline.
         if show_ip_location and res.nodes:
             unique_hop_ips: list[str] = []
             local_hop_ips: set[str] = set()
             for node in res.nodes:
                 for hop in node.hops:
-                    if not hop.ip:
+                    if not hop.ip or hop.masked:
                         continue
                     if is_public_routable_ip(hop.ip):
                         if hop.ip not in unique_hop_ips:
@@ -1740,7 +1940,7 @@ class PingService:
 
             for node in res.nodes:
                 for hop in node.hops:
-                    if hop.ip in hop_geo_map:
+                    if hop.ip and not hop.masked and hop.ip in hop_geo_map:
                         hop.geo = hop_geo_map[hop.ip]
                         if not hop.asn:
                             hop.asn = normalize_asn(hop.geo.asn)
@@ -1749,6 +1949,12 @@ class PingService:
                             hop.asn,
                             hop.geo.isp,
                         )
+                node.route_summary = summarize_route_path([h.route_tag for h in node.hops])
+        elif res.nodes:
+            for node in res.nodes:
+                for hop in node.hops:
+                    if hop.ip and not hop.masked:
+                        hop.route_tag = classify_hop_route(hop.ip, hop.asn)
                 node.route_summary = summarize_route_path([h.route_tag for h in node.hops])
 
         return res
@@ -1941,7 +2147,7 @@ class PingService:
             count=count,
             timeout_seconds=timeout_seconds,
         )
-        if builtin_res.get("status") != "permission_denied":
+        if builtin_res.get("status") not in {"permission_denied", "error"}:
             return builtin_res
 
         sys_res = await self._run_ping_subprocess(
@@ -1952,6 +2158,9 @@ class PingService:
         )
         if sys_res.get("status") != "tool_missing":
             return sys_res
+
+        if builtin_res.get("status") == "error":
+            return builtin_res
 
         return {
             "status": "permission_denied",

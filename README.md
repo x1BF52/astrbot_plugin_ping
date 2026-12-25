@@ -4,29 +4,29 @@
 
 ## 功能特性
 
-- **内置纯 Python ICMP Ping（开箱即用，无需安装 `ping` 命令）**：
-  - 基于 Python 标准库 `socket` 实现纯 Python ICMP / ICMPv6 探测（优先无特权 `SOCK_DGRAM` ICMP 套接字，自动回退 `SOCK_RAW`），精简 Docker 容器免装 `iputils-ping` 开箱即用；同时保留系统 `ping` 自动回退。
+- **内置纯 Python ICMP Ping（开箱即用，支持直接粘贴网址）**：
+  - 基于 Python 标准库 `socket` 实现纯 Python ICMP / ICMPv6 探测（优先无特权 `SOCK_DGRAM` ICMP 套接字，自动回退 `SOCK_RAW` 与系统 `ping`）；直接发送 `/ping https://example.com:8443/path` 自动裁切主机名执行 ICMP Ping，结果结论前置并在全部超时时给出 TCPing 建议。
 - **MTR 路由追踪（`/mtr` 或 `/ping mtr`）**：
   - 内置纯 Python 流水线并发 ICMP/ICMPv6 MTR 引擎，并支持自动回退系统 `mtr`、Windows `tracert` 与 Linux/macOS `traceroute`。
-  - 默认每跳发送 **4** 个探测包；支持 `-4`/`-6`、`-H`/`--hops` 自定义最大跳数、`-c` 每跳发包数；按东亚字符宽对齐展示各列，**默认仅显示跳数、节点 IP 与地理位置**；延迟统计、丢包率、每跳机房/运营商名、每跳 ASN 编号与三网骨干线路识别（`CN2 GIA/GT`、`163`、`9929`、`169`、`CMIN2`、`CMI`）均拆分为独立后台开关（全部默认关闭）；内置 **MTR 内网跳点脱敏**（默认开启，群聊中自动将宿主机局域网中间跳点显示为 `<内网跳点>`，避免泄露内网拓扑）。
+  - 默认每跳发送 **4** 个探测包；支持 `-4`/`-6`、`-H`/`--hops` 自定义最大跳数、`-c` 每跳发包数；默认开启每跳延迟与三网骨干线路特征识别（依据 IP 段与观测到的 ASN 标注 `CN2`、`163`、`9929`、`169`、`CMIN2`、`CMI`），丢包率/每跳 ISP/ASN 均可独立开关；内置 **本地与远程 MTR 内网跳点脱敏**（默认开启，群聊中自动将私有内网中间跳点显示为 `<内网跳点>`）。
 - **仅 DNS 模式（`/dns` 或 `/ping dns`）**：
-  - 支持同时向**多个 DNS 服务器**并发发起解析（支持 `-d ali,dnspod,cf,google`、`@ali @cf` 或 `-d all`），并支持通过 `-c <次数>` 对每个 DNS **连续解析多次**，输出每次平均/最小/最大解析延迟、成功率、TTL、CNAME 链，并自动检测多次解析是否变化及多节点一致性（快速排查 GeoDNS / CDN / DNS 污染）。
-  - 支持查询指定记录类型：`-t A` / `AAAA` / `CNAME` / `MX` / `TXT` / `NS` / `PTR`。
+  - 支持同时向**多个 DNS 服务器**并发发起解析（支持 `-d ali,dnspod,cf,google`、`@ali @cf` 或 `-d all`），并支持通过 `-c <次数>` 对每个 DNS **连续解析多次**，输出每次平均/最小/最大解析延迟、成功率、TTL、CNAME 链，并自动检测多次解析是否变化及多节点一致性。
+  - 支持自然输入记录类型（`/dns baidu.com AAAA` / `-t MX`）以及对公网 IP 自动反查 `PTR`（`/dns 1.1.1.1`），查询非 A/AAAA 记录时自动跳过不支持的 `system` 节点。
 - **TCPing 端口握手测速（`/tcping`、`/tcpping` 或 `/ping tcp`）**：
   - 纯 Python 异步 TCP 三次握手测速，无需任何特殊权限，可穿透禁 ICMP Ping 的目标。
-  - 支持 `example.com:443`、`[ipv6]:443`、`example.com 443`、`-p 443` 以及自动识别 `https://`（443）/ `http://`（80）默认端口，清晰区分连接成功、端口拒绝（Connection Refused）与防火墙超时。
+  - 支持 `example.com:443`、`example.com：443`、`[ipv6]:443`、`example.com 443`、`-p 443` 以及自动识别 `https://`（443）/ `http://`（80）默认端口，清晰区分连接成功、端口拒绝（Connection Refused）、混合失败与防火墙超时。
 - **公共 API 国内三网 / 全球多节点 Ping、TCPing、远程 MTR 与 HTTP 测速（`/mping`、`/mtcping`、`/cnping`、`/mmtr`、`/cnmtr`、`/http`）**：
-  - 内置 **Globalping API v1** 与 **Check-Host.net JSON API** 两个免费免密钥公共数据源，默认 `auto` 自动容错回退（Globalping 限流或异常时自动切换 Check-Host），亦支持选填 Globalping 免费个人 Token 提升频率上限。
-  - 全球默认包含国内节点（`CN`）及 `HK,JP,SG,US,DE`，支持 `-l 三网` / `-l 电信,联通,移动` / `-l CN,HK,JP,SG,US,DE` 等中英文地区与预设；默认节点数设为 `0` 时自动跟随默认地区列表长度（传入 `-l` 且未传 `--nodes` 时自动按所传地区数请求）。
-  - **国内非 IDC 普通网专用指令（动态 3 大区 × 3 运营商 9 宫格）**：`/cnping` 默认使用 `cn9` 模式，实时拉取 Globalping 在线探针（5 分钟内存缓存），按 **华北（北京及周边）/ 华东（上海及周边）/ 华南（广州及周边）× 电信 / 联通 / 移动** 9 个槽位动态挑选非 IDC 普通家宽网（`eyeball-network`）；某格暂无在线探针时自动跳过该格（不会整批 `422`），接口异常时依次降级为全国三网普通网 → 全国普通网 → 国内探针（绝不回退到海外节点）。`/cnmtr` 默认使用全国三网普通网 3 节点。
-  - **多节点任意端口 TCPing**：`/mtcping`（别名 `/mtcpping`，或 `/mping -p <端口>`）通过 Globalping `protocol: TCP` 与 Check-Host `check-tcp` 发起**真实 TCP 三次握手**，支持任意端口（22、80、443、3306、25565 等，绝不仅限 HTTP）。
-  - **独立显示开关**：本地 Ping/TCPing/DNS 默认开启运营商与 ASN 显示（`show_ip_isp=true`）；多节点探测默认仅显示地理位置，运营商名称（`multiping_show_carrier`）与 ASN（`multiping_show_asn`）独立可开关（默认关闭）；城市名中文化（`city_name_zh`）默认开启。
+  - 内置 **Globalping API v1** 与 **Check-Host.net JSON API** 两个免费免密钥公共数据源，默认 `auto` 自动容错回退并共享总超时预算，亦支持选填 Globalping 免费个人 Token 提升频率上限；`/http` 在结果展示中自动隐藏 URL 查询参数避免泄露敏感令牌。
+  - 全球默认包含国内节点（`CN`）及 `HK,JP,SG,US,DE`，支持 `-l 三网` / `-l CN,HK,JP,SG,US,DE` 以及自然中文地区简写（如 `/cnping 电信 cloudflare.com`、`/mping 日本 cloudflare.com`）。
+  - **国内三区三网固定矩阵（`CnMatrix`）**：`/cnping` 默认使用 `cn9` 固定 9 槽位模型，缓存 Globalping 在线探针（15 分钟缓存 + 失败短退避），按 **华北 / 华东 / 华南 × 电信 / 联通 / 移动** 严格挑选合格节点（每格 `limit=1`，绝不用重复节点充数；缺失槽位明确显示「缺测」与「超时」严格区分；不足 9 节点抽样时使用组合优化最大化覆盖三区与三网；严禁降级到海外节点）。`/cnmtr` 默认抽样 3 节点并区分“追踪完成”与“到达目标”。
+  - **多节点任意端口 TCPing**：`/mtcping`（别名 `/mtcpping`，或 `/mping -p <端口>`）通过 Globalping `protocol: TCP` 与 Check-Host `check-tcp` 发起**真实 TCP 三次握手**，支持任意端口（22、80、443、3306、25565 等）。
+  - **慢任务轻反馈与简洁配置页**：耗时超过 1.5 秒的多节点/路由探测自动发送一次简短“正在探测，请稍候…”提示；快捷指令统一收拢至配置页 `shortcuts` 分组（向下兼容旧顶层配置键）；空参数 `/ping` 返回精简上手卡片，`/ping --help` 查看完整文档。
 - **分级并发限流与单用户冷却（默认开启）**：
-  - 本地轻量诊断（Ping / TCPing / DNS）与耗时/远程任务（MTR / 多节点 API）分池并发限流，并支持按发送者设置冷却时间（默认 3 秒，`--help` 不受限制），避免群聊刷屏。
+  - 本地轻量诊断与耗时远程任务分池并发限流（含排队超时保护与单用户重入保护），并按平台命名空间做单用户冷却（默认 3 秒，参数错误与 `--help` 不计冷却）。
 - **后台默认 DNS + 单次指令自定义 DNS（零额外依赖）**：
-  - 纯 Python RFC 1035（UDP DNS + TC 截断自动回退 TCP DNS）与 RFC 8484（DoH `application/dns-message`）解析器，内置阿里、腾讯 DNSPod、114、Cloudflare、Google、Quad9 及对应 DoH 预设。
+  - 纯 Python RFC 1035（UDP DNS + TC 截断自动回退 TCP DNS）与 RFC 8484（DoH `application/dns-message`，禁用重定向并限制响应大小）解析器，内置阿里、腾讯 DNSPod、114、Cloudflare、Google、Quad9 及对应 DoH 预设。
 - **本地/内网/保留 IP 安全拦截（默认开启）**：
-  - 自动拦截回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.local`）、私有内网（`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`）、链路本地与云元数据网段（`169.254/16`、`fe80::/10`）、CGNAT（`100.64/10`）及 IPv4 映射 IPv6 地址（`::ffff:127.0.0.1`），防 DNS 重绑定与单次 `-d` DNS SSRF。
+  - 自动拦截回环地址（`127.0.0.0/8`、`::1`、`localhost`、`*.local`）、私有内网（`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`）、链路本地与云元数据网段（`169.254/16`、`fe80::/10`）、CGNAT（`100.64/10`）以及 IPv4-mapped / NAT64 / 6to4 / Teredo 等 IPv6 嵌入地址；关闭 `show_ip_location` 时严格不发起任何外部 IP 归属地请求。
 - **可选 IP 地理位置回传 & Markdown 输出开关**：
   - 并发异步查询目标 IP 与 MTR 每跳 IP 归属地（`ip-api.com` / `ipwho.is` / `ipinfo.io` 自动容错 + TTL 缓存 + 批量查询）；本地 Ping / TCPing / DNS 默认开启运营商与 ASN 显示（`show_ip_isp`），MTR 与多节点探测默认仅显示地理位置，城市中文翻译（`city_name_zh`）默认开启，均可在插件配置页独立开关。
   - 可在 AstrBot 插件配置页一键切换纯文本 / Markdown 输出并同步设置 `use_markdown` 标记。
@@ -110,11 +110,11 @@ git clone https://github.com/x1BF52/astrbot_plugin_ping.git
 | `output_markdown` | `true` | Markdown 格式输出开关（MTR 表格使用独立 ` ```text``` ` 等宽代码块） |
 | `city_name_zh` | `true` | 多节点及 IP 归属地常见城市/运营商名称中文化 |
 | `show_ip_isp` | `true` | 仅控制本地 **Ping / TCPing / DNS** 是否显示运营商与 ASN |
-| `multiping_show_carrier` / `multiping_show_asn` | `false` / `false` | 独立控制多节点探测（`/mping`、`/mtcping`、`/cnping`、`/mmtr`、`/cnmtr`、`/http`）是否显示节点运营商名与 ASN；默认仅显示地理位置 |
+| `multiping_show_carrier` / `multiping_show_asn` | `true` / `false` | 独立控制多节点探测（`/mping`、`/mtcping`、`/mmtr`、`/http`）是否显示中文运营商名与 ASN；`/cnping` 与 `/cnmtr` 始终展示运营商并按三网分组 |
 | `multiping_default_locations` | `CN+eyeball-network, HK, JP, SG, US, DE` | `/mping`、`/mtcping`、`/mmtr`、`/http` 共用的默认地区列表（国内默认优先非 IDC 普通网） |
 | `multiping_default_nodes` | `0` | `/mping`、`/mtcping`、`/http` 默认节点数；`0` 表示自动等于默认地区列表长度 |
 | `advanced.multimtr_default_nodes` | `3` | 仅控制 `/mmtr` 默认节点数（`0` 表示自动等于默认地区列表长度，上限 6） |
-| `advanced.cn_default_locations` | `["cn9"]` | 仅控制 `/cnping` 默认国内非 IDC 普通网策略（`cn9` 自动按华北/华东/华南 × 三网 9 宫格动态挑选在线普通网，也可手动填城市列表）；`/cnmtr` 默认使用全国三网普通网 3 节点 |
+| `advanced.cn_default_locations` | `["cn9"]` | 控制 `/cnping`（默认 9 节点）与 `/cnmtr`（默认 3 节点）的国内三区三网策略（`cn9` 自动按华北/华东/华南 × 电信/联通/移动拉丁方格动态挑选在线节点，也可手动填城市列表） |
 | `advanced.mtr_show_latency` / `mtr_show_loss` / `mtr_show_hop_isp` / `mtr_show_hop_asn` / `mtr_show_route_tag` | 全部 `false` | MTR（`/mtr`、`/mmtr`、`/cnmtr`）5 项独立显示开关；默认仅显示跳数、节点 IP 与地理位置 |
 | `advanced.command_cooldown_seconds` | `3` | 单用户指令冷却时间（秒，`0` 为关闭，`--help` 不受限制） |
 
@@ -164,13 +164,15 @@ MTR 路由追踪结果：1.1.1.1
 
 ```text
 astrbot_plugin_ping/
-├── main.py                # AstrBot Star 插件入口、多指令动态触发词同步与配置读取
+├── main.py                # AstrBot Star 插件入口、并发限流冷却与配置读取
+├── command_router.py      # 统一指令触发路由（遵循 wake_prefix、热同步与防重复回复）
 ├── ping_service.py        # 统一参数解析与 Ping / TCPing / MTR / DNS / 多节点业务编排
 ├── dns_resolver.py        # 纯 Python DNS（系统 / UDP / TCP / DoH）与多 DNS 多次解析引擎
 ├── icmp_probe.py          # 内置纯 Python ICMP/ICMPv6 引擎与系统 ping 回退
 ├── tcp_probe.py           # 纯 Python 异步 TCPing 三次握手测速引擎
 ├── mtr_probe.py           # 纯 Python 流水线 MTR 引擎与系统 mtr/tracert/traceroute 解析回退
 ├── multiping_service.py   # 公共 API 多节点 Ping / TCPing / 远程 MTR / HTTP 客户端（Globalping v1 + Check-Host.net）
+├── domestic_matrix.py     # 国内三区 × 三网固定 9 槽位矩阵（CnMatrix）选点、复核与统计模型
 ├── security.py            # 目标归一化、端口提取与本地/内网/保留 IP 安全过滤
 ├── geo_lookup.py          # IP 归属地异步多源查询、批量查询与 TTL 缓存
 ├── localization.py        # 国家/地区/城市与常见运营商中文化映射

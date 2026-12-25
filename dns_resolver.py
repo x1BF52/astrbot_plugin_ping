@@ -219,17 +219,23 @@ def parse_dns_spec(raw: str | None) -> tuple[DnsServerSpec | None, str | None]:
 
     # DoH (HTTPS only)
     if low.startswith("https://"):
-        parsed = urlsplit(token)
+        try:
+            parsed = urlsplit(token)
+            port_val = parsed.port if parsed.port is not None else 443
+        except ValueError:
+            return None, f"无效的 DoH 地址或端口：{token}"
         if not parsed.hostname:
             return None, f"无效的 DoH 地址：{token}"
         if parsed.username or parsed.password:
             return None, "DoH 地址不支持内嵌账号密码。"
+        if not (1 <= port_val <= 65535):
+            return None, f"DoH 端口超出有效范围 (1 ~ 65535)：{port_val}"
         label = f"DoH ({parsed.hostname})"
         return (
             DnsServerSpec(
                 transport="doh",
                 host=parsed.hostname,
-                port=parsed.port or 443,
+                port=port_val,
                 doh_url=token,
                 label=label,
                 is_custom=True,
@@ -282,12 +288,12 @@ def _parse_dns_ip_port(raw_addr: str) -> tuple[str, int, str | None]:
         host = text[1:end_idx]
         tail = text[end_idx + 1 :]
         if tail:
-            if not tail.startswith(":") or not tail[1:].isdigit():
+            if not tail.startswith(":") or not (tail[1:].isascii() and tail[1:].isdigit()):
                 return "", 53, f"无效的 DNS 端口号：{raw_addr}"
             port = int(tail[1:])
     elif text.count(":") == 1:
         maybe_host, maybe_port = text.rsplit(":", 1)
-        if not maybe_port.isdigit():
+        if not (maybe_port.isascii() and maybe_port.isdigit()):
             return "", 53, f"无效的 DNS 端口号：{raw_addr}"
         host = maybe_host
         port = int(maybe_port)
@@ -562,6 +568,7 @@ class DnsResolver:
         block_local_ip: bool,
         extra_blocked_cidrs: list[str],
         allowed_targets: list[str],
+        timeout_seconds: int = 4,
     ) -> str | None:
         """Prevent SSRF when an end user overrides DNS via -d / --dns / @."""
         if not spec.is_custom:
@@ -587,7 +594,11 @@ class DnsResolver:
             )
             if host_block:
                 return f"禁止单次指定本地 DoH 服务器 {spec.host}（{host_block}）。"
-            doh_ips, err = await self._resolve_system(spec.host, ip_version="auto", timeout_seconds=4)
+            doh_ips, err = await self._resolve_system(
+                spec.host,
+                ip_version="auto",
+                timeout_seconds=max(1, int(timeout_seconds)),
+            )
             if err or not doh_ips:
                 return f"无法解析指定的 DoH 服务器域名 {spec.host}。"
             for ip_item in doh_ips:
@@ -905,10 +916,20 @@ class DnsResolver:
             headers=headers,
             timeout=req_timeout,
             proxy=proxy_arg,
+            allow_redirects=False,
         ) as resp:
+            if resp.status in {301, 302, 303, 307, 308}:
+                raise RuntimeError("DoH 服务器尝试重定向，出于安全策略已拒绝")
             if resp.status != 200:
                 raise RuntimeError(f"DoH 返回 HTTP {resp.status}")
-            return await resp.read()
+            content_reader = getattr(resp, "content", None)
+            if content_reader is not None and hasattr(content_reader, "read"):
+                payload = await content_reader.read(65536)
+            else:
+                payload = await resp.read()
+            if len(payload) > 65535:
+                raise RuntimeError("DoH 响应体过大（超过 64 KB）")
+            return payload
 
     async def query_multi_servers(
         self,

@@ -332,6 +332,15 @@ CITY_ZH: dict[str, str] = {
     "liuzhou": "柳州",
     "beihai": "北海",
     "deyang": "德阳",
+    "puyang": "濮阳",
+    "shiyan": "十堰",
+    "meikeng": "梅坑",
+    "maoming": "茂名",
+    "heyuan": "河源",
+    "meizhou": "梅州",
+    "chaozhou": "潮州",
+    "jieyang": "揭阳",
+    "shaoguan": "韶关",
     "yibin": "宜宾",
     "nanchong": "南充",
     "qujing": "曲靖",
@@ -607,15 +616,101 @@ CITY_ZH: dict[str, str] = {
     "casablanca": "卡萨布兰卡",
 }
 
+CT_ASNS: frozenset[int] = frozenset(
+    {
+        4134,
+        4809,
+        4811,
+        4812,
+        4816,
+        4847,
+        17638,
+        23650,
+        23724,
+        38283,
+        58466,
+        134762,
+        134764,
+        134768,
+        134770,
+        134774,
+        136188,
+    }
+)
+CU_ASNS: frozenset[int] = frozenset(
+    {
+        4837,
+        4808,
+        9929,
+        10099,
+        17621,
+        17622,
+        17623,
+        17816,
+    }
+)
+CM_ASNS: frozenset[int] = frozenset(
+    {
+        9808,
+        9394,
+        58807,
+        58453,
+        24400,
+        24445,
+        56040,
+        56041,
+        56042,
+        56044,
+        56045,
+        56046,
+        56047,
+        56048,
+    }
+)
+CN_CARRIER_LABELS: dict[str, str] = {
+    "ct": "中国电信",
+    "cu": "中国联通",
+    "cm": "中国移动",
+}
+
+_ASN_CARRIER_ZH: dict[int, str] = {
+    **{asn: "中国电信" for asn in CT_ASNS},
+    **{asn: "中国联通" for asn in CU_ASNS},
+    **{asn: "中国移动" for asn in CM_ASNS},
+    4538: "中国教育网",
+    7497: "中国科技网",
+    7641: "中国广电",
+    37963: "阿里云",
+    45102: "阿里云国际",
+    45090: "腾讯云",
+    132203: "腾讯云国际",
+    55990: "华为云",
+    136907: "华为云",
+    137718: "火山引擎",
+    55967: "百度云",
+    135377: "优刻得",
+    13335: "Cloudflare",
+    16509: "AWS",
+    15169: "Google",
+    8075: "Microsoft",
+    24940: "Hetzner",
+    16276: "OVH",
+    14061: "DigitalOcean",
+    63949: "Linode",
+}
+
+_ASN_DIGITS_RE = re.compile(r"(?:AS[\s\-]*)?(\d+)", re.IGNORECASE)
+
 _CARRIER_ZH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"china\s*telecom|chinanet|chinatelecom|\bct\b", re.IGNORECASE), "中国电信"),
-    (re.compile(r"china\s*unicom|china169|cncgroup", re.IGNORECASE), "中国联通"),
-    (re.compile(r"china\s*mobile|\bcmnet\b|\bcmcc\b", re.IGNORECASE), "中国移动"),
+    (re.compile(r"china\s*telecom|chinanet|chinatelecom", re.IGNORECASE), "中国电信"),
+    (re.compile(r"china\s*unicom|china169|cncgroup|cnc\s*group", re.IGNORECASE), "中国联通"),
+    (re.compile(r"china\s*mobile|\bcmnet\b|\bcmcc\b|china\s*tietong|henan\s*mobile", re.IGNORECASE), "中国移动"),
     (re.compile(r"china\s*broadnet|\bcbn\b", re.IGNORECASE), "中国广电"),
     (re.compile(r"china\s*education|\bcernet\b", re.IGNORECASE), "中国教育网"),
     (re.compile(r"alibaba|aliyun|alicloud", re.IGNORECASE), "阿里云"),
     (re.compile(r"tencent", re.IGNORECASE), "腾讯云"),
     (re.compile(r"huawei\s*cloud|huawei", re.IGNORECASE), "华为云"),
+    (re.compile(r"volcano\s*engine|volcengine", re.IGNORECASE), "火山引擎"),
     (re.compile(r"baidu", re.IGNORECASE), "百度云"),
     (re.compile(r"ucloud", re.IGNORECASE), "优刻得"),
     (re.compile(r"chunghwa\s*telecom|\bhinet\b", re.IGNORECASE), "中华电信"),
@@ -624,6 +719,75 @@ _CARRIER_ZH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"softbank", re.IGNORECASE), "软银"),
     (re.compile(r"korea\s*telecom", re.IGNORECASE), "韩国电信"),
 )
+
+
+def parse_asn_number(raw_asn: int | str | None) -> int:
+    """Extract positive integer ASN from values like 4134, 'AS4134', or 'China Telecom AS4134'."""
+    if raw_asn is None or isinstance(raw_asn, bool):
+        return 0
+    if isinstance(raw_asn, int):
+        return raw_asn if raw_asn > 0 else 0
+    text = str(raw_asn).strip()
+    if not text:
+        return 0
+    m = _ASN_DIGITS_RE.match(text)
+    if not m:
+        m = re.search(r"(?:^|\b)AS\s*[-:]?\s*(\d+)\b", text, re.IGNORECASE)
+    if not m:
+        return 0
+    try:
+        val = int(m.group(1))
+    except ValueError:
+        return 0
+    return val if val > 0 else 0
+
+
+_NON_MAINLAND_CARRIER_HINTS = (
+    "hong kong",
+    "hkt",
+    "pccw",
+    "macau",
+    "ctm",
+    "taiwan",
+    "chunghwa",
+    "korea",
+    "ntt",
+    "kddi",
+    "softbank",
+    "singtel",
+    "starhub",
+)
+
+
+def classify_cn_carrier(
+    asn: int | str | None,
+    network: str = "",
+    *,
+    country: str = "",
+) -> str:
+    """Classify a probe/node into 'ct' (Telecom), 'cu' (Unicom), 'cm' (Mobile), or ''."""
+    asn_num = parse_asn_number(asn)
+    if asn_num in CT_ASNS:
+        return "ct"
+    if asn_num in CU_ASNS:
+        return "cu"
+    if asn_num in CM_ASNS:
+        return "cm"
+    low = (network or "").lower()
+    if any(k in low for k in ("china telecom", "chinatelecom", "chinanet", "ctcc", "中国电信")):
+        return "ct"
+    if any(k in low for k in ("china unicom", "china169", "cncgroup", "cnc group", "cucc", "中国联通")):
+        return "cu"
+    if any(k in low for k in ("china mobile", "cmnet", "cmcc", "china tietong", "henan mobile", "中国移动")):
+        return "cm"
+    if (country or "").strip().upper() == "CN" and not any(h in low for h in _NON_MAINLAND_CARRIER_HINTS):
+        if "telecom" in low or "电信" in low:
+            return "ct"
+        if "unicom" in low or "联通" in low:
+            return "cu"
+        if "mobile" in low or "移动" in low:
+            return "cm"
+    return ""
 
 
 def localize_country(country: str, *, use_zh: bool = True) -> str:
@@ -668,14 +832,39 @@ def localize_city(city: str, *, use_zh: bool = True) -> str:
     return raw
 
 
-def localize_carrier(network: str, *, use_zh: bool = True) -> str:
-    """Convert common carrier/ISP names to concise Chinese labels when use_zh is True."""
+def localize_carrier(
+    network: str,
+    asn: int | str | None = None,
+    *,
+    use_zh: bool = True,
+) -> str:
+    """Convert common carrier/ISP names to concise labels, keeping ASN authoritative for CN 3-ISPs."""
     raw = (network or "").strip()
-    if not raw or not use_zh:
-        return raw
-    for pattern, zh_name in _CARRIER_ZH_PATTERNS:
-        if pattern.search(raw):
-            return zh_name
+    asn_num = parse_asn_number(asn)
+    if not use_zh:
+        if raw:
+            return raw
+        if asn_num in CT_ASNS:
+            return "China Telecom"
+        if asn_num in CU_ASNS:
+            return "China Unicom"
+        if asn_num in CM_ASNS:
+            return "China Mobile"
+        fallback_name = _ASN_CARRIER_ZH.get(asn_num, "")
+        return fallback_name if fallback_name.isascii() else ""
+    # For authoritative CN 3-ISP ASNs, ASN takes precedence so grouping and display never disagree
+    if asn_num in CT_ASNS:
+        return "中国电信"
+    if asn_num in CU_ASNS:
+        return "中国联通"
+    if asn_num in CM_ASNS:
+        return "中国移动"
+    if raw:
+        for pattern, zh_name in _CARRIER_ZH_PATTERNS:
+            if pattern.search(raw):
+                return zh_name
+    if asn_num in _ASN_CARRIER_ZH:
+        return _ASN_CARRIER_ZH[asn_num]
     return raw
 
 

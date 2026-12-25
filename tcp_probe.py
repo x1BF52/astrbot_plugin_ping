@@ -84,6 +84,11 @@ async def run_tcp_probe(
         if refused_count > 0 and timeout_count == 0:
             status = "refused"
             error_message = f"目标端口 TCP {safe_port} 连接被拒绝 (Connection Refused)，端口未开放或服务未监听。"
+        elif refused_count > 0 and timeout_count > 0:
+            status = "refused"
+            error_message = (
+                f"目标端口 TCP {safe_port} 连接失败（{refused_count} 次被拒绝，{timeout_count} 次超时）。"
+            )
         elif timeout_count > 0:
             status = "timeout"
             error_message = f"目标端口 TCP {safe_port} 连接全部超时（可能被防火墙丢弃或目标不可达）。"
