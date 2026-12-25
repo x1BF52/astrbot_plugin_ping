@@ -2153,9 +2153,9 @@ class TestV15OverhaulAndEdgeCases(unittest.IsolatedAsyncioTestCase):
         )
         md = ping_service.format_multiping_result(res, use_markdown=True, show_carrier=False)
         self.assertIn("**国内三网多节点 Ping 结果**：`cloudflare.com`", md)
-        self.assertIn("- **中国电信**", md)
-        self.assertIn("- **中国联通**", md)
-        self.assertIn("- **中国移动**", md)
+        self.assertIn("**【中国电信】**", md)
+        self.assertIn("**【中国联通】**", md)
+        self.assertIn("**【中国移动】**", md)
         # Inside known carrier groups, redundant "(中国电信)" is omitted in favor of concise "华东·宁波"
         self.assertIn("华东·宁波", md)
         self.assertIn("华东·上海", md)
@@ -2163,8 +2163,8 @@ class TestV15OverhaulAndEdgeCases(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("华东·宁波 (中国电信)", md)
         self.assertIn("提示", md)
         # Carrier order: Telecom before Unicom before Mobile
-        self.assertLess(md.index("- **中国电信**"), md.index("- **中国联通**"))
-        self.assertLess(md.index("- **中国联通**"), md.index("- **中国移动**"))
+        self.assertLess(md.index("**【中国电信】**"), md.index("**【中国联通】**"))
+        self.assertLess(md.index("**【中国联通】**"), md.index("**【中国移动】**"))
 
         plain = ping_service.format_multiping_result(res, use_markdown=False, show_carrier=False)
         self.assertIn("【中国电信】", plain)
@@ -2864,6 +2864,72 @@ class TestV16CnMatrixTrustAndChatUX(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(req_mtcp)
         self.assertEqual(req_mtcp.port, 8080)
         self.assertTrue(req_mtcp.full_output)
+
+        # 6. Consumer broadband ASN (AS17621) preferred over premium CUII (AS9929) in the same city
+        sh_probes = [
+            {
+                "location": {"country": "CN", "city": "Shanghai", "asn": 9929, "network": "CHINA UNICOM Industrial Internet"},
+                "tags": ["eyeball-network"],
+            },
+            {
+                "location": {"country": "CN", "city": "Shanghai", "asn": 17621, "network": "China Unicom Shanghai network"},
+                "tags": ["eyeball-network"],
+            },
+        ]
+        _, sh_locs = ping_service.build_cn_matrix_plan(sh_probes, max_slots=9)
+        self.assertEqual(sh_locs, ["Shanghai+AS17621+eyeball-network"])
+
+        # 7. Factual 7-region geographic labels: Wuhan -> 华中·武汉, Xi'an -> 西北·西安, Changsha -> 华中·长沙
+        geo_res = ping_service.MultiPingResult(
+            ok=True,
+            status="ok",
+            target="example.com",
+            provider="globalping",
+            group_by_carrier=True,
+            nodes=[
+                ping_service.MultiPingNodeResult(
+                    location="中国·武汉", country="CN", city="Wuhan",
+                    network="China Mobile", asn="AS9808", ok=True, status="ok", avg_ms=54.5, loss_pct=0.0,
+                ),
+                ping_service.MultiPingNodeResult(
+                    location="中国·西安", country="CN", city="Xi'an",
+                    network="China Telecom", asn="AS4134", ok=True, status="ok", avg_ms=160.0, loss_pct=0.0,
+                ),
+                ping_service.MultiPingNodeResult(
+                    location="中国·长沙", country="CN", city="Changsha",
+                    network="China Unicom", asn="AS4837", ok=True, status="ok", avg_ms=210.0, loss_pct=0.0,
+                ),
+            ],
+        )
+        geo_md = ping_service.format_multiping_result(geo_res, use_markdown=True)
+        self.assertIn("华中·武汉", geo_md)
+        self.assertNotIn("华东·武汉", geo_md)
+        self.assertIn("西北·西安", geo_md)
+        self.assertNotIn("华北·西安", geo_md)
+        self.assertIn("华中·长沙", geo_md)
+        self.assertNotIn("华南·长沙", geo_md)
+
+    async def test_probes_stale_cache_reused_when_refresh_fails(self):
+        import time as _time
+
+        cached_probes = [
+            {
+                "location": {"country": "CN", "city": "Beijing", "asn": 4808, "network": "China Unicom"},
+                "tags": ["eyeball-network"],
+            }
+        ]
+        sess = _FakeHttpSession([_FakeHttpResponse(503, {})])
+
+        async def _get_sess():
+            return sess
+
+        svc = ping_service.PingService(_get_sess)._multiping
+        svc._probes_cache = cached_probes
+        svc._probes_cache_expires = _time.monotonic() - 10.0
+        svc._probes_stale_expires = _time.monotonic() + 3600.0
+
+        got = await svc._get_globalping_probes(timeout_seconds=8.0, proxy="")
+        self.assertEqual(got, cached_probes)
 
 
 if __name__ == "__main__":

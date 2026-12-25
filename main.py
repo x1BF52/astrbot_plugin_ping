@@ -531,7 +531,11 @@ class PingPlugin(Star):
                     else opts.multiping_default_locations
                 ),
                 default_tcp_port=opts.default_tcp_port,
-                multiping_timeout=opts.multiping_timeout,
+                multiping_timeout=(
+                    max(opts.multiping_timeout, 20)
+                    if is_cn_mode
+                    else opts.multiping_timeout
+                ),
                 block_local_ip=opts.block_local_ip,
                 extra_blocked_cidrs=opts.extra_blocked_cidrs,
                 allowed_targets=opts.allowed_targets,

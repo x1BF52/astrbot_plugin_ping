@@ -12,6 +12,7 @@ from .domestic_matrix import (
     CN_REGION_LABELS,
     CN_REGIONS,
     classify_cn_region,
+    get_cn_city_region_label,
 )
 from .localization import (
     CN_CARRIER_LABELS,
@@ -820,18 +821,22 @@ def format_multiping_result(
                 summary = "暂无合格探针"
 
             if use_markdown:
-                lines.append(f"- **{c_name}**（{summary}）")
+                lines.append("")
+                lines.append(f"**【{c_name}】**（{summary}）")
             else:
                 lines.append(f"【{c_name}】{summary}")
 
             for slot in visible_slots:
-                reg_label = CN_REGION_LABELS[slot.region]
                 city_disp = (
                     localize_city(slot.probe_city, use_zh=city_name_zh)
                     if slot.probe_city
                     else ""
                 )
-                slot_label = f"{reg_label}·{city_disp}" if city_disp else reg_label
+                if city_disp:
+                    reg_label = get_cn_city_region_label(slot.probe_city, fallback_bucket=slot.region)
+                    slot_label = f"{reg_label}·{city_disp}" if reg_label else city_disp
+                else:
+                    slot_label = CN_REGION_LABELS[slot.region]
                 if show_asn and slot.probe_asn:
                     slot_label = f"{slot_label} ({slot.probe_asn})"
 
@@ -852,7 +857,7 @@ def format_multiping_result(
                     metric = f"缺测（{reason}）"
 
                 if use_markdown:
-                    lines.append(f"  - **{slot_label}**：{metric}")
+                    lines.append(f"- **{slot_label}**：{metric}")
                 else:
                     lines.append(f"  {slot_label}：{metric}")
     elif result.group_by_carrier:
@@ -879,7 +884,8 @@ def format_multiping_result(
             else:
                 summary = f"可达 {_code(f'0/{len(g_nodes)}', use_markdown)}"
             if use_markdown:
-                lines.append(f"- **{g_name}**（{summary}）")
+                lines.append("")
+                lines.append(f"**【{g_name}】**（{summary}）")
             else:
                 lines.append(f"【{g_name}】{summary}")
             for node in g_nodes:
@@ -887,9 +893,8 @@ def format_multiping_result(
                 is_known_cn_group = gkey in CN_CARRIER_LABELS
                 if is_known_cn_group and node.city:
                     city_disp = localize_city(node.city, use_zh=city_name_zh)
-                    reg, _ = classify_cn_region(node.city)
-                    reg_prefix = f"{CN_REGION_LABELS[reg]}·" if reg in CN_REGION_LABELS else ""
-                    label = f"{reg_prefix}{city_disp}"
+                    reg_label = get_cn_city_region_label(node.city)
+                    label = f"{reg_label}·{city_disp}" if reg_label else city_disp
                     if show_asn and node.asn:
                         label = f"{label} ({node.asn})"
                 else:
@@ -903,9 +908,16 @@ def format_multiping_result(
                         show_carrier=effective_show_carrier,
                         show_asn=show_asn,
                     )
-                metric = _render_node_metric(node)
+                if node.ok and node.avg_ms is not None:
+                    metric = _code(_fmt_ms(node.avg_ms), use_markdown)
+                    if node.loss_pct > 0:
+                        metric += f"（丢包 {node.loss_pct:.0f}%）"
+                    if multi_ip and node.resolved_ip:
+                        metric += f" [{_code(node.resolved_ip, use_markdown)}]"
+                else:
+                    metric = node.error_message or "超时"
                 if use_markdown:
-                    lines.append(f"  - **{label}**：{metric}")
+                    lines.append(f"- **{label}**：{metric}")
                 else:
                     lines.append(f"  {label}：{metric}")
     else:

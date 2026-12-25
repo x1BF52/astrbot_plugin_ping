@@ -33,6 +33,9 @@ CN_CARRIER_FULL: dict[str, str] = {
 }
 
 ALL_CN_CARRIER_ASNS: frozenset[int] = CT_ASNS | CU_ASNS | CM_ASNS
+# Deprioritize premium/enterprise backbone ASNs (CN2 / CUII 9929 / CMIN2) behind ordinary
+# consumer broadband ASNs when both are online in the same city so domestic latency isn't skewed.
+_PREMIUM_BACKBONE_ASNS: frozenset[int] = frozenset({4809, 9929, 58807})
 _CLOUD_IDC_ASNS: frozenset[int] = frozenset(
     {37963, 45102, 45090, 132203, 55990, 136907, 137718, 55967, 135377, 139180, 146817, 207529}
 )
@@ -98,6 +101,85 @@ REGION_CITY_PRIORITY: dict[str, tuple[str, int]] = {
     "kunming": ("south", 4),
     "guiyang": ("south", 4),
 }
+
+# Real 7-region Chinese geographic labels for human-facing display
+# (prevents misleading bucket prefixes like "华东·武汉", "华北·西安", or "华南·长沙").
+CITY_ACTUAL_REGION_ZH: dict[str, str] = {
+    # 华北
+    "beijing": "华北",
+    "tianjin": "华北",
+    "shijiazhuang": "华北",
+    "langfang": "华北",
+    "baoding": "华北",
+    "tangshan": "华北",
+    "taiyuan": "华北",
+    "hohhot": "华北",
+    # 东北
+    "dalian": "东北",
+    "shenyang": "东北",
+    "harbin": "东北",
+    "changchun": "东北",
+    # 华东
+    "shanghai": "华东",
+    "suzhou": "华东",
+    "wuxi": "华东",
+    "hangzhou": "华东",
+    "nanjing": "华东",
+    "ningbo": "华东",
+    "changzhou": "华东",
+    "nantong": "华东",
+    "jiaxing": "华东",
+    "huzhou": "华东",
+    "hefei": "华东",
+    "wuhu": "华东",
+    "yangzhou": "华东",
+    "fuzhou": "华东",
+    "xiamen": "华东",
+    "nanchang": "华东",
+    "jinan": "华东",
+    "qingdao": "华东",
+    # 华中
+    "wuhan": "华中",
+    "shiyan": "华中",
+    "changsha": "华中",
+    "zhengzhou": "华中",
+    "puyang": "华中",
+    # 华南
+    "guangzhou": "华南",
+    "shenzhen": "华南",
+    "dongguan": "华南",
+    "foshan": "华南",
+    "zhuhai": "华南",
+    "huizhou": "华南",
+    "zhongshan": "华南",
+    "jiangmen": "华南",
+    "shantou": "华南",
+    "meikeng": "华南",
+    "guilin": "华南",
+    "nanning": "华南",
+    "liuzhou": "华南",
+    "haikou": "华南",
+    # 西南
+    "chengdu": "西南",
+    "chongqing": "西南",
+    "kunming": "西南",
+    "guiyang": "西南",
+    # 西北
+    "xi'an": "西北",
+    "xian": "西北",
+    "lanzhou": "西北",
+    "urumqi": "西北",
+}
+
+
+def get_cn_city_region_label(city: str, *, fallback_bucket: str = "") -> str:
+    """Return the factual Chinese geographic region label (华北/东北/华东/华中/华南/西南/西北) for display."""
+    low = (city or "").strip().lower()
+    if low in CITY_ACTUAL_REGION_ZH:
+        return CITY_ACTUAL_REGION_ZH[low]
+    if low.endswith(" city") and low[:-5] in CITY_ACTUAL_REGION_ZH:
+        return CITY_ACTUAL_REGION_ZH[low[:-5]]
+    return CN_REGION_LABELS.get(fallback_bucket, "")
 
 _LATIN_SLOT_ORDER: tuple[tuple[str, str], ...] = (
     ("north", "ct"),
@@ -210,8 +292,8 @@ def build_cn_matrix_plan(
         for car in CN_CARRIERS
     }
 
-    # (region, carrier) -> list of (tier, prio, city, asn_num, is_eyeball)
-    candidates: dict[tuple[str, str], list[tuple[int, int, str, int, bool]]] = {}
+    # (region, carrier) -> list of (tier, prio, is_premium, city, asn_num, is_eyeball)
+    candidates: dict[tuple[str, str], list[tuple[int, int, int, str, int, bool]]] = {}
     for probe in probes:
         if not isinstance(probe, dict):
             continue
@@ -244,12 +326,13 @@ def build_cn_matrix_plan(
         region, prio = classify_cn_region(city, lat, lon)
         if not region:
             continue
+        is_premium = 1 if asn_num in _PREMIUM_BACKBONE_ASNS else 0
         candidates.setdefault((region, carrier), []).append(
-            (tier, prio, city, asn_num, is_eyeball)
+            (tier, prio, is_premium, city, asn_num, is_eyeball)
         )
 
     for c_list in candidates.values():
-        c_list.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        c_list.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
 
     # Choose up to safe_target available slots using exact combinatorial optimization
     # (<= C(9,4)=126 subsets), guaranteeing maximum region & carrier coverage even when some slots are offline.
@@ -279,7 +362,7 @@ def build_cn_matrix_plan(
     seen_city_asn: set[tuple[str, int]] = set()
     for picked_key in best_subset:
         slot_obj = slots[picked_key]
-        for _tier, _prio, city, asn_num, is_eyeball in candidates[picked_key]:
+        for _tier, _prio, _is_prem, city, asn_num, is_eyeball in candidates[picked_key]:
             dedup_key = (city.lower(), asn_num)
             if dedup_key in seen_city_asn:
                 continue

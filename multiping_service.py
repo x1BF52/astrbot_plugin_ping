@@ -42,7 +42,8 @@ MultiPingProviderMode = Literal["auto", "globalping", "check-host"]
 _GLOBALPING_BASE = "https://api.globalping.io/v1/measurements"
 _GLOBALPING_PROBES_URL = "https://api.globalping.io/v1/probes"
 _PROBES_CACHE_TTL_SECONDS = 900.0
-_PROBES_FAILURE_COOLDOWN_SECONDS = 30.0
+_PROBES_STALE_TTL_SECONDS = 7200.0
+_PROBES_FAILURE_COOLDOWN_SECONDS = 10.0
 _CHECKHOST_PING_URL = "https://check-host.net/check-ping"
 _CHECKHOST_TCP_URL = "https://check-host.net/check-tcp"
 _CHECKHOST_HTTP_URL = "https://check-host.net/check-http"
@@ -952,7 +953,9 @@ class MultiPingService:
         self._get_session = session_getter
         self._probes_cache: list[dict[str, Any]] | None = None
         self._probes_cache_expires: float = 0.0
+        self._probes_stale_expires: float = 0.0
         self._probes_fail_until: float = 0.0
+        self._probes_inflight: asyncio.Future[list[dict[str, Any]]] | None = None
 
     async def _get_globalping_probes(
         self,
@@ -960,22 +963,40 @@ class MultiPingService:
         timeout_seconds: float,
         proxy: str,
     ) -> list[dict[str, Any]]:
-        """Fetch and cache Globalping online probes list (15 min TTL, 30s failure backoff)."""
+        """Fetch and cache Globalping online probes list with in-flight dedup and stale fallback."""
         now = time.monotonic()
         if self._probes_cache is not None and self._probes_cache_expires > now:
             return self._probes_cache
+        has_stale = self._probes_cache is not None and self._probes_stale_expires > now
         if self._probes_fail_until > now:
+            return self._probes_cache if has_stale and self._probes_cache is not None else []
+
+        wait_budget = min(12.0, max(4.0, float(timeout_seconds)))
+        if self._probes_inflight is not None and not self._probes_inflight.done():
+            try:
+                res = await asyncio.wait_for(asyncio.shield(self._probes_inflight), timeout=wait_budget)
+                if res:
+                    return res
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+            now_after = time.monotonic()
+            if self._probes_cache is not None and self._probes_stale_expires > now_after:
+                return self._probes_cache
             return []
 
-        session = await self._get_session()
-        proxy_arg = proxy.strip() or None
-        headers = {
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip, deflate",
-            "User-Agent": _USER_AGENT,
-        }
-        req_timeout = aiohttp.ClientTimeout(total=min(6.0, max(2.0, timeout_seconds)))
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[list[dict[str, Any]]] = loop.create_future()
+        self._probes_inflight = fut
+        result: list[dict[str, Any]] = []
         try:
+            session = await self._get_session()
+            proxy_arg = proxy.strip() or None
+            headers = {
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+                "User-Agent": _USER_AGENT,
+            }
+            req_timeout = aiohttp.ClientTimeout(total=wait_budget)
             async with session.get(
                 _GLOBALPING_PROBES_URL,
                 headers=headers,
@@ -984,19 +1005,30 @@ class MultiPingService:
             ) as resp:
                 if resp.status != 200:
                     _logger.warning("Globalping /v1/probes returned HTTP %s", resp.status)
-                    self._probes_fail_until = now + _PROBES_FAILURE_COOLDOWN_SECONDS
-                    return []
-                data = await resp.json(content_type=None)
-            if isinstance(data, list):
-                self._probes_cache = data
-                self._probes_cache_expires = now + _PROBES_CACHE_TTL_SECONDS
-                self._probes_fail_until = 0.0
-                return data
+                    self._probes_fail_until = time.monotonic() + _PROBES_FAILURE_COOLDOWN_SECONDS
+                else:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, list) and data:
+                        done_now = time.monotonic()
+                        self._probes_cache = data
+                        self._probes_cache_expires = done_now + _PROBES_CACHE_TTL_SECONDS
+                        self._probes_stale_expires = done_now + _PROBES_STALE_TTL_SECONDS
+                        self._probes_fail_until = 0.0
+                        result = data
+                    else:
+                        _logger.warning("Globalping /v1/probes returned empty or invalid payload")
+                        self._probes_fail_until = time.monotonic() + _PROBES_FAILURE_COOLDOWN_SECONDS
         except Exception as exc:
-            _logger.warning("Failed to fetch Globalping /v1/probes: %s", exc)
-            self._probes_fail_until = now + _PROBES_FAILURE_COOLDOWN_SECONDS
-            return []
-        return []
+            _logger.warning("Failed to fetch Globalping /v1/probes: %r", exc)
+            self._probes_fail_until = time.monotonic() + _PROBES_FAILURE_COOLDOWN_SECONDS
+        finally:
+            if not result and self._probes_cache is not None and self._probes_stale_expires > time.monotonic():
+                result = self._probes_cache
+            if not fut.done():
+                fut.set_result(result)
+            if self._probes_inflight is fut:
+                self._probes_inflight = None
+        return result
 
     async def _expand_cn_matrix_locations(
         self,
@@ -1097,7 +1129,7 @@ class MultiPingService:
         used_locs, cn_plan, note = await self._expand_cn_matrix_locations(
             locations,
             node_count=node_count,
-            timeout_seconds=min(6.0, float(timeout_seconds) / 3.0),
+            timeout_seconds=min(12.0, max(5.0, float(timeout_seconds) * 0.6)),
             proxy=proxy,
         )
         all_cn_only = cn_only or (bool(used_locs) and all(_is_cn_location(loc) for loc in used_locs))
